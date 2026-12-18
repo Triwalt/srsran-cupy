@@ -360,7 +360,7 @@
   "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[61-repetition-1848]",
   "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[64-HARQ-924]",
   "tests/ldpc/test_public.py::test_rate_dematch_finite_llr_saturation_both_backends[64-repetition-1848]",
-  "tests/ldpc/test_public.py::test_rate_dematch_rejects_buffer_ending_inside_filler_both_backends",
   "tests/ldpc/test_public.py::test_rate_dematch_sequential_clipping_and_fixed_markers_both_backends",
-  "tests/ldpc/test_public.py::test_rate_dematch_short_buffers_wrap_by_effective_length_both_backends"
+  "tests/ldpc/test_public.py::test_rate_match_dematch_reject_buffer_ending_inside_filler_both_backends",
+  "tests/ldpc/test_public.py::test_rate_match_dematch_short_buffers_wrap_by_effective_length_both_backends"
 ]

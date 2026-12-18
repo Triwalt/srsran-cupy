@@ -635,6 +635,8 @@ class _CupyBackend:
         systematic_bits = (parameters["K"] - 2) * lifting_size
         filler_start = systematic_bits - metadata.nof_filler_bits
         filler_stop = systematic_bits
+        if metadata.nof_filler_bits and filler_start <= buffer_length < filler_stop:
+            raise ContractError("Nref buffer must not end inside the filler region")
         shift_k0 = int(
             np.floor(
                 _RV_SHIFT_FACTOR[base_graph][metadata.rv]
@@ -650,13 +652,18 @@ class _CupyBackend:
         output_index = 0
         input_index = shift_k0
         while output_index < metadata.rm_length:
-            if filler_start <= input_index < filler_stop:
-                input_index = filler_stop
-            chunk_stop = filler_start if input_index < filler_start else buffer_length
+            input_index %= buffer_length
+            if buffer_length <= filler_start:
+                chunk_stop = buffer_length
+            elif input_index < filler_start:
+                chunk_stop = filler_start
+            else:
+                if input_index < filler_stop:
+                    input_index = filler_stop
+                if input_index >= buffer_length:
+                    continue
+                chunk_stop = buffer_length
             count = min(chunk_stop - input_index, metadata.rm_length - output_index)
-            if count <= 0:
-                input_index = filler_stop % buffer_length
-                continue
             selected[output_index : output_index + count] = codeblock[
                 input_index : input_index + count
             ]
