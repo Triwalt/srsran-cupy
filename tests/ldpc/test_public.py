@@ -250,6 +250,48 @@ def test_rate_dematch_rejects_buffer_ending_inside_filler_both_backends():
         )
 
 
+def test_rate_dematch_short_buffers_wrap_by_effective_length_both_backends():
+    config = SegmenterConfig(
+        BaseGraph.BG2,
+        nof_ch_symbols=255,
+        rv=0,
+        modulation="QPSK",
+        nref=263,
+    )
+    received = ldpc.segment_rx(
+        backend.xp.ones(510, dtype=backend.xp.int8),
+        336,
+        config,
+    )[0]
+    result = _host(ldpc.rate_dematch(received.llrs, received.metadata, new_data=True).llrs)
+    np.testing.assert_array_equal(result[:247], 2)
+    np.testing.assert_array_equal(result[247:263], 1)
+    assert result[263] == 0
+    np.testing.assert_array_equal(result[264:352], 127)
+    np.testing.assert_array_equal(result[352:], 0)
+
+    metadata = CodeBlockMetadata(
+        base_graph=BaseGraph.BG2,
+        lifting_size=2,
+        rv=0,
+        modulation="QPSK",
+        nref=8,
+        full_length=100,
+        rm_length=12,
+        nof_filler_bits=0,
+    )
+    result = _host(
+        ldpc.rate_dematch(
+            backend.xp.ones(12, dtype=backend.xp.int8),
+            metadata,
+            new_data=True,
+        ).llrs
+    )
+    np.testing.assert_array_equal(result[:4], 2)
+    np.testing.assert_array_equal(result[4:8], 1)
+    np.testing.assert_array_equal(result[8:], 0)
+
+
 def test_early_termination_honors_minimum_iterations_both_backends():
     rng = np.random.default_rng(6122026)
     message = rng.integers(0, 2, size=22 * 128, dtype=np.uint8)

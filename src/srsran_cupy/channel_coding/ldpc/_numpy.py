@@ -515,23 +515,18 @@ class _NumpyBackend:
         tmp_index = shift_k0
         copy_mode = new_data
         while source_offset < source.size:
-            if tmp_index < nof_info_bits:
-                count = min(nof_info_bits - tmp_index, source.size - source_offset)
-                contribution = source[source_offset : source_offset + count]
-                target = output[tmp_index : tmp_index + count]
-                if copy_mode:
-                    target[:] = contribution
-                else:
-                    target[:] = _combine_llrs(target, contribution)
-                tmp_index += count
-                source_offset += count
-            elif copy_mode:
-                output[:nof_info_bits] = 0
-
-            if tmp_index < nof_systematic_bits:
-                tmp_index = nof_systematic_bits
-
-            count = min(buffer_length - tmp_index, source.size - source_offset)
+            tmp_index %= buffer_length
+            if buffer_length <= nof_info_bits:
+                chunk_stop = buffer_length
+            elif tmp_index < nof_info_bits:
+                chunk_stop = nof_info_bits
+            else:
+                if tmp_index < nof_systematic_bits:
+                    tmp_index = nof_systematic_bits
+                if tmp_index >= buffer_length:
+                    continue
+                chunk_stop = buffer_length
+            count = min(chunk_stop - tmp_index, source.size - source_offset)
             contribution = source[source_offset : source_offset + count]
             target = output[tmp_index : tmp_index + count]
             if copy_mode:

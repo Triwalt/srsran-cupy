@@ -725,23 +725,18 @@ class _CupyBackend:
         filler_stop = systematic_bits
         copy_mode = new_data
         while output_offset < deinterleaved.size:
-            if tmp_index < filler_start:
-                count = min(filler_start - tmp_index, deinterleaved.size - output_offset)
-                contribution = deinterleaved[output_offset : output_offset + count]
-                target = output[tmp_index : tmp_index + count]
-                if copy_mode:
-                    target[:] = contribution
-                else:
-                    target[:] = _combine_llrs(target, contribution)
-                tmp_index += count
-                output_offset += count
-            elif copy_mode:
-                output[:filler_start] = 0
-
-            if tmp_index < filler_stop:
-                tmp_index = filler_stop
-
-            count = min(buffer_length - tmp_index, deinterleaved.size - output_offset)
+            tmp_index %= buffer_length
+            if buffer_length <= filler_start:
+                chunk_stop = buffer_length
+            elif tmp_index < filler_start:
+                chunk_stop = filler_start
+            else:
+                if tmp_index < filler_stop:
+                    tmp_index = filler_stop
+                if tmp_index >= buffer_length:
+                    continue
+                chunk_stop = buffer_length
+            count = min(chunk_stop - tmp_index, deinterleaved.size - output_offset)
             contribution = deinterleaved[output_offset : output_offset + count]
             target = output[tmp_index : tmp_index + count]
             if copy_mode:
