@@ -250,6 +250,18 @@ def test_mapper_parameters_and_archives():
         modulation.check(audit, result)
 
 
+def test_lower_phy_core():
+    cpu, gpu = (set(required_ids(ROOT, MODULES["group3"], b)) for b in BACKENDS)
+    channel = {node for node in cpu if node.startswith("tests/lower_phy/test_channel.py::")}
+    assert len(cpu) == 53 and len(channel) == 39
+    assert "tests/lower_phy/test_channel.py::test_no_cublas_path" in channel
+    assert cpu < gpu
+    assert gpu - cpu == {
+        "tests/lower_phy/test_ofdm.py::TestOFDM::test_no_host_table_upload_on_warm_path",
+        "tests/lower_phy/test_ofdm.py::TestOFDM::test_stream_workspace_isolation",
+    }
+
+
 def test_modulation_registration():
     spec = MODULES["group2"]
     assert not spec.operations and not spec.cpp
