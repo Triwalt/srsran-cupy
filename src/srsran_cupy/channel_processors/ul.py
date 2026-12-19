@@ -114,8 +114,9 @@ def pdsch_rx_offline(grid, cfg):
     和 CRB0/PRB0 导频原点；当前范围不包含多层分离及有噪信道验收。
     """
     from .resources import plan_resources
-    from .modem import gold_bits, modulate
-    from ._ul_front import soft_demodulate
+    from .modem import gold_bits, public_soft_demodulate, descramble_llr
+    from ._pilots import generate_dmrs
+    from ._public_estimation import estimate as public_estimate, equalize as public_equalize
 
     if type(cfg) is not dict:
         raise TypeError('cfg must be an ordinary dict')
@@ -136,47 +137,24 @@ def pdsch_rx_offline(grid, cfg):
         raise NotImplementedError('offline peer requires zero-dB power ratios and no PTRS')
     plan = plan_resources(cfg)
     pl, pk = plan.dmrs_l, plan.dmrs_k[0]
-    first = cfg['bwp_start_rb'] + cfg['rb_start']
-    if cfg['dmrs_reference'] == 'PRB0':
-        first -= cfg['bwp_start_rb']
-    slot = cfg['slot_index'] % (10 * (1 << cfg['numerology']))
-    nid = cfg['dmrs_scrambling_id']
-    sequences = []
-    for symbol in cfg['dmrs_symbols']:
-        init = ((14 * slot + symbol + 1) * (2 * nid + 1) * (1 << 17)
-                + 2 * nid + cfg['n_scid']) % (1 << 31)
-        bits = gold_bits(init, 12 * (first + cfg['rb_count']))
-        sequences.append(modulate(bits, 'QPSK')[6 * first:])
-    pilots = cp.concatenate(sequences)
+    pilots = generate_dmrs(cfg).value
     received = grid[0, pl, pk]
     ls = received / pilots
     if not bool(cp.all(cp.isfinite(ls))) or not bool(cp.any(cp.abs(ls) > 0)):
         raise ValueError('PDSCH has no usable received DMRS')
-    # 先在每个导频符号内插值，再在时间方向插值；分配两端沿用最近的导频。
-    width = cfg['rb_count'] * 12
-    k0 = (cfg['bwp_start_rb'] + cfg['rb_start']) * 12
-    freq = cp.arange(width, dtype=cp.float32)
-    pilot_freq = cp.arange(0, width, 2, dtype=cp.float32)
     ls = ls.reshape(len(cfg['dmrs_symbols']), -1)
-    responses = cp.stack([(cp.interp(freq, pilot_freq, row.real)
-                           + cp.complex64(1j) * cp.interp(freq, pilot_freq, row.imag)).astype(cp.complex64)
-                          for row in ls])
-    channel_grid = cp.zeros((14, 12 * cfg['grid_n_rb']), dtype=cp.complex64)
-    symbols = cfg['dmrs_symbols']
-    for symbol in range(cfg['start_symbol'], cfg['start_symbol'] + cfg['nof_symbols']):
-        right = next((i for i, value in enumerate(symbols) if value >= symbol), len(symbols) - 1)
-        left = max(0, right - 1) if symbol < symbols[right] else right
-        weight = (symbol - symbols[left]) / (symbols[right] - symbols[left]) if right != left else 0.0
-        channel_grid[symbol, k0:k0 + width] = responses[left] + cp.float32(weight) * (responses[right] - responses[left])
+    public = public_estimate(grid, cfg, pilots, 1e-6, enable_cbf16=False)
+    channel_grid = public.channel_estimates[0, 0]
     channel = channel_grid[plan.data_l, plan.data_k]
     power = cp.abs(channel) ** 2
     if not bool(cp.all(cp.isfinite(power) & (power > cp.finfo(cp.float32).tiny))):
         raise ValueError('PDSCH has an unusable data channel estimate')
     data = grid[0, plan.data_l, plan.data_k]
-    equalized = (data * cp.conj(channel) / power).astype(cp.complex64)
-    llr_float, quantized = soft_demodulate(equalized, cp.asarray(1e-6, dtype=cp.float32), 'QPSK')
+    equalized, equalized_variance = public_equalize(
+        data[None, :], channel[None, :], public.noise_variances)
+    llr_float, quantized = public_soft_demodulate(equalized, equalized_variance, 'QPSK')
     gold = gold_bits((cfg['rnti'] << 15) + cfg['n_id'], plan.total_bits)
-    llr = cp.ascontiguousarray((quantized.astype(cp.int16) * (1 - 2 * gold.astype(cp.int16))).astype(cp.int8))
+    llr = descramble_llr(quantized, gold)
     tb, ok, coding, diag = decode_transport_block(llr, actual, plan.total_bits)
     stages = dict(input_grid=grid, data_l=plan.data_l, data_k=plan.data_k,
                   dmrs_l=pl, dmrs_k=pk, dmrs_reference=pilots, dmrs_received=received,
@@ -185,7 +163,9 @@ def pdsch_rx_offline(grid, cfg):
                   data_llr=llr, **coding)
     diagnostics = dict(coding=diag, direction='pdsch', nof_layers=1,
                        modulation='QPSK', G=plan.total_bits, data_re=int(plan.data_l.size),
-                       equalizer='DMRS LS, linear frequency/time interpolation, single-layer ZF',
+                       equalizer='DMRS LS/CFO average, raised-cosine smoothing, single-layer ZF',
+                       channel_estimation_interface='channel_estimation.estimate_channel',
+                       equalization_interface='channel_estimation.equalize',
                        scope='single-layer QPSK noiseless offline peer',
                        payload_backend='CuPy CUDA' if GPU else 'NumPy CPU', host_payload_fallback=False)
     return PdschOfflineResult(tb, bool(ok), stages, diagnostics)

@@ -1,8 +1,8 @@
 """在 common.backend 选定的 NumPy/CuPy 数组上完成 NR SCH 编解码。
 
-元数据计算以 srsRAN release_24_10 为基准。_coding_tables.json 中的静态基图
-提取自其 AGPL-3.0-or-later 查找表，版权与来源见 NOTICE.md。
-迁移自 channel_processors_交付/src/rfai_sch/coding.py；GPU 核保持原实现。
+公共 TX/RX 委托 6 号 LDPC（release_25_10）与 7 号 CRC；不兼容的固定观测、
+RV 等输入明确保留私有路径。元数据计算及私有核以 release_24_10 为基准。
+_coding_tables.json 中的静态基图来源与版权见 NOTICE.md。
 运行时不依赖参考输出、上游源码或 py3gpp。
 """
 
@@ -12,13 +12,8 @@ from pathlib import Path
 import json
 from ...common.backend import xp as cp, GPU, to_host
 
-try:
-    from ...channel_coding import crc_bits as _public_crc_bits
-except ModuleNotFoundError as exc:
-    # 只兼容公共包尚未合入；公共包自身缺依赖或运行失败应直接暴露。
-    if exc.name != 'srsran_cupy.channel_coding':
-        raise
-    _public_crc_bits = None
+from ...channel_coding import crc_bits as _public_crc_bits, crc_check as _public_crc_check
+from . import _public_ldpc
 
 if GPU:
     from ._coding_kernels import kernel
@@ -55,12 +50,7 @@ def _bits(x):
 def crc_bits(bits, kind='16'):
     """返回所选后端的 uint8 CRC 比特，不含原载荷；寄存器初值为零。"""
     _bits(bits)
-    width, poly = _CRC[kind]
-    if _public_crc_bits is not None:
-        return _public_crc_bits(bits, 'CRC'+kind, xp=cp)
-    out = cp.empty(width, dtype=cp.uint8)
-    kernel('crc')((1,), (1,), (bits,out,bits.size,width,poly))
-    return out
+    return _public_crc_bits(bits, 'CRC'+kind, xp=cp)
 
 
 def append_crc(bits, kind='16'):
@@ -269,6 +259,16 @@ def encode_transport_block(tb_bytes, cfg, G):
     meta=transport_metadata(cfg,G)
     _array(tb_bytes,cp.uint8,meta['A']//8)
     bits=cp.unpackbits(tb_bytes,bitorder='big')
+    restriction=_public_ldpc.tx_restriction(meta)
+    if restriction is None:
+        output,stages=_public_ldpc.encode(bits,meta)
+        stages.update(tb_bytes=tb_bytes.copy(),tb_bits=bits,rate_matched_bits=output)
+        return output,stages,{**_device_diagnostics(),**meta,
+            'ldpc_segmenter_path':'channel_coding.ldpc.segment_tx',
+            'ldpc_encode_path':'channel_coding.ldpc.encode',
+            'ldpc_rate_match_path':'channel_coding.ldpc.rate_match',
+            'ldpc_public_restriction':None,'crc_path':'channel_coding.crc',
+            'scheduling':'public LDPC segmentation, per-CB encoding and rate matching'}
     withcrc=append_crc(bits,'16' if meta['tb_crc_bits']==16 else '24A')
     padded=cp.pad(withcrc,(0,meta['zero_pad']))
     stages={'tb_bytes':tb_bytes.copy(),'tb_bits':bits,'tb_with_crc':withcrc,
@@ -285,7 +285,11 @@ def encode_transport_block(tb_bytes, cfg, G):
         stages.update({f'cb_{r}_bits':data,f'cb_{r}_encoded':cw,f'cb_{r}_rate_matched':rm})
         outputs.append(rm)
     output=cp.concatenate(outputs); stages['rate_matched_bits']=output
-    return output,stages,{**_device_diagnostics(),**meta}
+    return output,stages,{**_device_diagnostics(),**meta,
+        'ldpc_segmenter_path':'channel_processors._coding private segmentation',
+        'ldpc_encode_path':'channel_processors._coding.ldpc_encode',
+        'ldpc_rate_match_path':'channel_processors._coding.rate_match',
+        'ldpc_public_restriction':restriction,'crc_path':'channel_coding.crc'}
 
 
 def decode_transport_block(descrambled_llr_int8, cfg, G, *, options=None):
@@ -304,13 +308,23 @@ def decode_transport_block(descrambled_llr_int8, cfg, G, *, options=None):
     kernel('llr_stats')((min(128,(G+255)//256),),(256,),(descrambled_llr_int8,stats,G))
     nonzero,nfixed,invalid=map(int,to_host(stats))
     if invalid: raise ValueError('LLR must be finite +/-120 or fixed +/-127')
-    recovered_batch=_recover_batch(descrambled_llr_int8,meta)
-    decoded_batch,decode_info=_decode_batch(recovered_batch,meta['base_graph'],meta['Zc'],
-        meta['Kprime'],meta['C'],maxiter,early)
+    restriction=_public_ldpc.decode_restriction(meta,nonzero,nfixed)
+    public_decode=restriction is None
+    recovery_restriction=(restriction if not public_decode else
+        _public_ldpc.recovery_restriction(descrambled_llr_int8,meta))
+    public_recovery=recovery_restriction is None
+    recovered_batch=(_public_ldpc.recover(descrambled_llr_int8,meta) if public_recovery else
+        _recover_batch(descrambled_llr_int8,meta))
+    if public_decode:
+        decoded_batch,public_results=_public_ldpc.decode(recovered_batch,meta,maxiter,early)
+        decode_info=None
+    else:
+        decoded_batch,decode_info=_decode_batch(recovered_batch,meta['base_graph'],meta['Zc'],
+            meta['Kprime'],meta['C'],maxiter,early)
     crc_status=cp.empty(meta['C']+1,dtype=cp.int32)
     if meta['C']>1:
-        kernel('crc_check_blocks')((meta['C'],),(1,),
-            (decoded_batch,crc_status,meta['K'],meta['Kprime'],24,_CRC['24B'][1]))
+        crc_status[:meta['C']]=_public_crc_check(
+            decoded_batch[:,:meta['Kprime']],'CRC24B',xp=cp)
     else:
         crc_status[0]=1
     for cb in meta['codeblocks']:
@@ -320,15 +334,31 @@ def decode_transport_block(descrambled_llr_int8, cfg, G, *, options=None):
         pieces.append(data[:meta['cb_info_bits']])
         stages.update({f'cb_{r}_recovered_llr':recovered,f'cb_{r}_decoded':decoded})
     withcrc=cp.concatenate(pieces)[:meta['B']]
-    width,poly=_CRC['16' if meta['tb_crc_bits']==16 else '24A']
-    kernel('crc_check_blocks')((1,),(1,),
-        (withcrc,crc_status[meta['C']:],meta['B'],meta['B'],width,poly))
-    status=to_host(cp.concatenate((decode_info,crc_status)))
+    crc_status[meta['C']]=_public_crc_check(
+        withcrc,'CRC16' if meta['tb_crc_bits']==16 else 'CRC24A',xp=cp)
+    status=to_host(crc_status)
+    private_info=None if public_decode else to_host(decode_info)
+    decoder_path=('channel_coding.ldpc.decode' if public_decode else
+                  'channel_processors._coding._decode_batch')
+    recovery_path=('channel_coding.ldpc.segment_rx + channel_coding.ldpc.rate_dematch'
+        if public_recovery else 'channel_processors._coding._recover_batch')
     for cb in meta['codeblocks']:
-        r=cb['index']; it,bad=map(int,status[r*2:r*2+2])
-        cbd.append({**cb,'iterations':it,'syndrome_weight':bad,'parity_ok':bad==0,
-            'algorithm':'layered normalized min-sum','normalization':0.75,
-            'cb_crc_ok':bool(status[2*meta['C']+r]) if meta['C']>1 else None})
+        r=cb['index']
+        if public_decode:
+            result=public_results[r]; it=result.iterations
+            parity_ok=result.converged; bad=0 if parity_ok else None
+        else:
+            it,bad=map(int,private_info[r*2:r*2+2]); parity_ok=bad==0
+        cbd.append({**cb,'iterations':it,'syndrome_weight':bad,'parity_ok':parity_ok,
+            'algorithm':('public integer min-sum' if public_decode else
+                         'layered normalized min-sum'),
+            'normalization':0.8 if public_decode else 0.75,
+            'decoder_path':decoder_path,'rate_recovery_path':recovery_path,
+            'decoder_backend':'cupy CUDA' if GPU else 'numpy CPU',
+            'public_decoder_restriction':restriction,
+            'public_recovery_restriction':recovery_restriction,
+            'syndrome_weight_available':not public_decode or parity_ok,
+            'cb_crc_ok':bool(status[r]) if meta['C']>1 else None})
     crcok=bool(status[-1])
     tb=cp.packbits(withcrc[:meta['A']],bitorder='big')
     fixed_input=cp.abs(descrambled_llr_int8.astype(cp.int16))==127
@@ -348,6 +378,14 @@ def decode_transport_block(descrambled_llr_int8, cfg, G, *, options=None):
           'fixed_constraint_violations':fixed_violations,
           'fixed_constraints_ok':fixed_violations==0,
           'max_iterations':maxiter,'early_stop':early,
+          'ldpc_decode_path':decoder_path,'ldpc_rate_dematch_path':recovery_path,
+          'ldpc_public_restriction':restriction,
+          'ldpc_public_recovery_restriction':recovery_restriction,
+          'crc_path':'channel_coding.crc',
+          'public_ldpc_cache':('module 6 retains per-metadata HARQ copies; new_data=True; '
+              'no combining; GPU implementation is bound to its initialization device'),
+          'scheduling':('per-CB public integer decoder with independent early stopping'
+              if public_decode else _device_diagnostics()['scheduling']),
           'rate_recovery':'reference ordered saturated sum +/-120; fixed +/-127; puncture=0; filler=+127',
           'failure_reason':None if ok else ('no informative LLR' if not nonzero else
               'fixed LLR constraint violated' if fixed_violations else 'CRC failed')}

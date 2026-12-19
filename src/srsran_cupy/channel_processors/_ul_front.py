@@ -1,6 +1,6 @@
 """双后端单层 PUSCH 接收前端，输入为未经改写的 Point A 网格。
 
-DMRS 生成及信道估计遵循 srsRAN release_24_10（AGPL-3.0）的
+4 号生成 DMRS，5 号负责估计与均衡。审计阶段沿用 release_24_10（AGPL-3.0）的
 lib/phy/upper/signal_processors/dmrs_pusch_estimator_impl.cpp。
 本模块不读取测试向量或预期载荷。
 """
@@ -10,8 +10,10 @@ from types import SimpleNamespace
 
 from ..common.backend import xp as cp, GPU, to_host
 
-from .modem import bf16_compatible, gold_bits, modulate
-from ._ul_front_dmrs import low_papr
+from .modem import bf16_compatible, gold_bits, public_soft_demodulate, descramble_llr
+from ._public_estimation import equalize as public_equalize
+from ._pilots import generate_dmrs
+from .. import precoding
 from ._ul_front_fast import estimate_ports, soft_demodulate_fast
 
 _QM = {'QPSK': 2, '16QAM': 4, '64QAM': 6, '256QAM': 8}
@@ -25,22 +27,9 @@ def _plan(cfg):
 
 
 def _pilots(cfg):
-    # PUSCH 以 CRB0 为 DMRS 原点，序列偏移需包含 BWP 起点。
-    first = cfg['bwp_start_rb'] + cfg['rb_start']
-    length = 6 * cfg['rb_count']
-    # CDM2 下，分配 RB 内的 DMRS 符号不承载数据，沿用上游 +3 dB 导频幅度增益。
+    # 先按单位幅度生成复数导频，再按 CDM 约定施加幅度增益。
     beta = cp.float32(10 ** ((3.0 if cfg['cdm_groups_without_data'] == 2 else 0.0) / 20))
-    if cfg['transform_precoding']:
-        seq = low_papr(length, cfg['low_papr_n_id'] % 30)
-        return cp.tile(seq * beta, len(cfg['dmrs_symbols']))
-    pilots = []
-    slot = cfg['slot_index'] % (10 * (1 << cfg['numerology']))
-    nid = cfg['dmrs_scrambling_id']
-    for symbol in cfg['dmrs_symbols']:
-        init = ((14 * slot + symbol + 1) * (2 * nid + 1) * (1 << 17) + 2 * nid + cfg['n_scid']) % (1 << 31)
-        seq = modulate(gold_bits(init, 2 * (6 * first + length)), 'QPSK')
-        pilots.append(seq[6 * first:] * beta)
-    return cp.concatenate(pilots)
+    return generate_dmrs(cfg).value * beta
 
 
 def soft_demodulate(symbols, variance, modulation):
@@ -145,21 +134,14 @@ def receive(grid, cfg, *, allow_empty=False):
     stages.update(est)
     channel = h[:, dl, dk]
     data = rounded[cp.asarray(ports)[:, None], dl[None, :], dk[None, :]]
-    power = cp.abs(channel) ** 2
-    # 逐 RE 合并各接收端口；分母为信道总功率，保持单层数据的单位增益。
-    denom = cp.sum(power, axis=0)
-    valid = cp.isfinite(denom) & (denom > cp.finfo(cp.float32).tiny)
-    inv = cp.where(valid, 1 / cp.where(valid, denom, cp.float32(1)), cp.float32(0))
-    equalized = (cp.sum(data * cp.conj(channel), axis=0) * inv).astype(cp.complex64)
-    variance = cp.where(valid, cp.sum(power * noise[:, None], axis=0) * inv * inv, cp.float32(cp.inf)).astype(cp.float32)
+    equalized, variance = public_equalize(data, channel, noise)
     before_idft = equalized.copy()
     if cfg['transform_precoding']:
-        width = 12 * cfg['rb_count']
-        equalized = cp.fft.ifft(equalized.reshape(-1, width), axis=1, norm='ortho').astype(cp.complex64).ravel()
-    llr_float, quantized = soft_demodulate(equalized, variance, cfg['modulation'])
+        equalized = precoding.deprecode_ofdm_symbol(equalized, M_rb=cfg['rb_count'])
+    demodulator = public_soft_demodulate if cfg['modulation'] == 'QPSK' else soft_demodulate
+    llr_float, quantized = demodulator(equalized, variance, cfg['modulation'])
     gold = gold_bits((cfg['rnti'] << 15) + cfg['n_id'], int(quantized.size))
-    # 用 int16 计算解扰符号翻转，再转回 int8，避免在窄类型中做中间运算。
-    descrambled = cp.ascontiguousarray((quantized.astype(cp.int16) * (1 - 2 * gold.astype(cp.int16))).astype(cp.int8))
+    descrambled = descramble_llr(quantized, gold)
     finite = cp.isfinite(variance)
     count = int(cp.count_nonzero(finite))
     if not count:
@@ -176,7 +158,12 @@ def receive(grid, cfg, *, allow_empty=False):
                        transform_precoding=bool(cfg['transform_precoding']),
                        dc_position=cfg['dc_position'], dc_policy='zero channel; preserve RE and G',
                        channel_estimator='DMRS LS/CFO average, raised-cosine virtual pilots, linear frequency interpolation',
+                       channel_estimation_interface='channel_estimation.estimate_channel',
+                       equalization_interface='channel_estimation.equalize',
                        equalizer='single-layer multiport ZF with matched-filter combining',
+                       soft_demodulator=('modulation.DemodulationMapper' if cfg['modulation'] == 'QPSK'
+                                         else 'channel_processors.soft_demodulate'),
+                       audit_only='LS, filter, residual and frequency interpolation recomputed separately',
                        llr_convention='log(P0/P1), positive=0', llr_quantization='round away from zero; clip +/-120',
                        payload_backend='CuPy CUDA' if GPU else 'NumPy CPU', host_payload_fallback=False,
                        bf16_compatibility=True, rx_observation_valid=True)

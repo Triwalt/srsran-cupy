@@ -23,6 +23,14 @@ def host_stages(stages):
     return {key: to_host(value) for key, value in stages.items()}
 
 
+def coding_paths(result):
+    diag = result.diagnostics.get("coding", result.diagnostics)
+    return {
+        key: value for key, value in diag.items()
+        if key.endswith("_path") or key.startswith("ldpc_public_")
+    }
+
+
 def save_trace(folder, name, arrays):
     path = folder / (name + ".npz")
     with path.open("xb") as stream:
@@ -53,7 +61,7 @@ def official(direction, index, folder=None):
         for key in ("harq", "csi1", "csi2"):
             check(np.array_equal(arrays[key], to_host(getattr(result, key))), "UCI binding")
     row = compare(direction, cfg, original, expected, arrays, result.diagnostics)
-    row.update(name=name, stages=len(arrays), config=cfg)
+    row.update(name=name, stages=len(arrays), config=cfg, coding=coding_paths(result))
     if folder:
         row["sha256"] = save_trace(folder, name, arrays)
     check(row["passed"], name + ": " + str(row["checks"]))
@@ -111,13 +119,17 @@ def cross_configs():
     )
 
 
-def loopback(direction, folder=None):
+def loopback(direction, folder=None, *, seed=None, retained=None):
     dl = direction == "pdsch"
     if direction == "cross":
         cfg, rx_cfg = cross_configs()
     else:
         cfg = rx_cfg = fixture(direction, 1 if dl else 0)[0]
-    tb = ((xp.arange(cfg["tbs_bits"] // 8, dtype=xp.int32) * 37 + 19) % 256).astype(xp.uint8)
+    size = cfg["tbs_bits"] // 8
+    if seed is None:
+        tb = ((xp.arange(size, dtype=xp.int32) * 37 + 19) % 256).astype(xp.uint8)
+    else:
+        tb = xp.asarray(np.random.default_rng(seed).integers(256, size=size, dtype=np.uint8))
     original = to_host(tb).copy()
     tx = (sch.pdsch_tx if cfg["direction"] == "pdsch" else sch.pusch_tx_offline)(tb, cfg)
     n = 1 << (12 * cfg["grid_n_rb"]).bit_length()
@@ -139,9 +151,15 @@ def loopback(direction, folder=None):
         fft=n,
         config=cfg,
         rx_config=rx_cfg,
+        tx_coding=coding_paths(tx),
+        rx_coding=coding_paths(rx),
         tb_crc_ok=bool(rx.tb_crc_ok),
         input_sha256=hashlib.sha256(original.tobytes()).hexdigest(),
     )
+    if retained is not None:
+        retained.update({"tx_" + k: v for k, v in tx.stages.items()})
+        retained.update({"rx_" + k: v for k, v in rx.stages.items()})
+        retained.update(samples=trace.samples, restored=trace.rx_grid, input_tb=tb, output_tb=rx.tb_bytes)
     if folder:
         stages = {"tx_" + k: v for k, v in tx.stages.items()}
         stages.update({"rx_" + k: v for k, v in rx.stages.items()})
