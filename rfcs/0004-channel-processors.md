@@ -21,6 +21,18 @@
 
 lib/ran/precoding/precoding_codebooks.cpp 的 make_identity(L) 约定为 I/√L。保留该默认值。归档回放在配置中统一显式提供 I，按每端口幅度核验。两者多层时不同，禁止根据输出拟合增益。当前只处理方形缩放单位阵。
 
+### 3.1 接收诊断字段（提案，关联 [#24](https://github.com/Triwalt/srsran-cupy/issues/24)）
+
+两个接收入口均在 `result.diagnostics["coding"]["codeblocks"]` 返回逐码块记录。请 1、6、9 号共同确认以下约定。
+
+| 译码路径 | parity_ok | syndrome_weight_available | syndrome_weight |
+|---|---|---|---|
+| 6 号公共译码已收敛 | true | true | 0 |
+| 6 号公共译码未收敛 | false | false | None（JSON null） |
+| 9 号兼容译码 | 由实际校验确定 | true | 非负整数 |
+
+原来按整数汇总 `syndrome_weight` 的调用方应先检查可用性标志，单独统计缺失项。公共译码器只报告收敛状态，未提供失败时的非零校验行数，不能将缺失计为 0。链路验收仍须分别检查 TB 字节和 `tb_crc_ok`。
+
 ## 4. 验收
 
 [向量测试](../tests/channel_processors/test_processor_vectors.py) 直接运行或由 pytest 收集。下行 24 例要求支撑集一致，原始和 BF16 兼容网格最大复误差均严格小于 √2/256。上行 27 例按字节和逐位核对 TB、控制字段及状态，另独立复算 CRC。无噪声测试要求原始 TB 完全恢复，并核对附加的 CRC 比特。另测改变 TB 不改变导频、错误 RNTI 不能通过 CRC。保存方式和复跑命令见模块说明。

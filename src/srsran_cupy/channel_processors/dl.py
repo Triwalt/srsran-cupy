@@ -10,13 +10,21 @@ import math
 from ..common.backend import GPU, xp as cp
 from .api import SchConfig, TxResult
 from ._coding import encode_transport_block
-from .modem import require_array, gold_bits, modulate, bf16_compatible
+from .modem import require_array, gold_bits, modulate, bf16_compatible, scramble_bits
 
 from .resources import plan_resources
+from .. import precoding, sequences
+from ._pilots import generate_dmrs
 
 _QM = {'QPSK': 2, '16QAM': 4, '64QAM': 6, '256QAM': 8}
 def _identity(layers, scale):
     return cp.eye(layers, dtype=cp.complex64) * scale
+
+
+def _public_weights(weights):
+    """9 号保留 [P,L] 阶段记录，8 号构造函数接收 [L,P]。"""
+    ports, layers = weights.shape
+    return precoding.PrecodingWeightMatrix(layers, ports, weights.T)
 
 
 def _data_plan(cfg):
@@ -173,52 +181,44 @@ def _transmit(tb, cfg, actual, geom, *, dmrs_boost_db=0.0):
         raise ValueError('encoder output length differs from resource G')
     init = (actual.rnti << 15) + actual.n_id
     gold = gold_bits(init, G)
-    scrambled = encoded ^ gold
+    scrambled = scramble_bits(encoded, gold)
     qam = modulate(scrambled, actual.modulation)
-    # 按 TS 38.211 做层映射：x_l(i) = d(i*L+l)。
-    layers = cp.ascontiguousarray(qam.reshape(-1, actual.nof_layers).T)
-    ports = layers * scale
+    layers = precoding.map_layers([qam], actual.nof_layers)
+    # 配置和阶段记录是 [P,L]，8 号构造函数收 [L,P]。这里只转置，不共轭。
+    matrix = _public_weights(weights)
+    ports = precoding.apply_precoding(layers, matrix, quantize_cbf16=False)
     grid = cp.zeros((actual.nof_layers, 14, actual.grid_n_rb*12), cp.complex64)
     grid[:, data_l, data_k] = ports
-    k0 = 12*(actual.bwp_start_rb + actual.rb_start)
+
+    start_rb = actual.bwp_start_rb + actual.rb_start
     reference = actual.bwp_start_rb if actual.dmrs_reference == 'PRB0' else 0
-    first = actual.bwp_start_rb + actual.rb_start - reference
     slot = actual.slot_index % (10*(1 << actual.numerology))
-    sequences, dmrs_bits, dmrs_inits = [], [], []
+    refs = generate_dmrs(cfg)
+    pilot_layers = refs.value.reshape(actual.nof_layers, -1)
+    # 目前只接受缩放单位阵。不同 CDM 组占用不同子载波，不能跨组混合。
+    pilots = pilot_layers * (scale * cp.float32(10 ** (dmrs_boost_db / 20)))
+    mapped = sequences.ReferenceSignals(refs.port, refs.symbol, refs.subcarrier, pilots.ravel())
+    sequences.map_reference(mapped, grid)
+    dmrs_mask = cp.zeros_like(grid, dtype=cp.bool_)
+    dmrs_mask[refs.port, refs.symbol, refs.subcarrier] = True
+    pl = refs.symbol.reshape(actual.nof_layers, -1)[0]
+    pilot_k = refs.subcarrier.reshape(actual.nof_layers, -1)
+
+    # 4 号只返回实际占用的导频。阶段记录还需从参考 RB 起的完整 Gold 比特。
+    dmrs_bits, dmrs_inits = [], []
     for symbol in actual.dmrs_symbols:
         cinit = ((14*slot+symbol+1)*(2*actual.dmrs_scrambling_id+1)*(1 << 17)
                  + 2*actual.dmrs_scrambling_id + actual.n_scid) % (1 << 31)
-        bits = gold_bits(cinit, 12*(first+actual.rb_count))
-        sequences.append(modulate(bits, 'QPSK')[6*first:6*(first+actual.rb_count)])
-        dmrs_bits.append(bits)
+        dmrs_bits.append(gold_bits(cinit, 12*(start_rb + actual.rb_count - reference)))
         dmrs_inits.append(cinit)
-    base = cp.concatenate(sequences)
-    pl = cp.repeat(cp.asarray(actual.dmrs_symbols, cp.int32), 6*actual.rb_count)
-    even_k = cp.tile(cp.arange(k0, k0+12*actual.rb_count, 2, dtype=cp.int32),
-                     len(actual.dmrs_symbols))
-    pilot_layers, pilots, pilot_k = [], [], []
-    dmrs_mask = cp.zeros_like(grid, dtype=cp.bool_)
-    for port in range(actual.nof_layers):
-        sequence = base.copy()
-        if port % 2:
-            # 每个 PRB 有 6 个导频，长度为偶数，因此跨符号拼接后奇偶位置仍与符号内一致。
-            sequence[1::2] *= cp.float32(-1)
-        pilot_layers.append(sequence.copy())
-        sequence *= scale * cp.float32(10 ** (dmrs_boost_db / 20))
-        # 端口 0/1 共用偶数子载波，端口 2/3 移到奇数子载波；组内用交替符号区分。
-        pk = even_k + port//2
-        grid[port, pl, pk] = sequence
-        dmrs_mask[port, pl, pk] = True
-        pilots.append(sequence)
-        pilot_k.append(pk)
     stages = dict(stages)
     stages.update(gold=gold, scrambled_bits=scrambled, qam=qam,
                   layer_symbols=layers, port_symbols=ports, precoding_weights=weights,
                   dmrs_gold_bits=cp.concatenate(dmrs_bits),
                   dmrs_c_init=cp.asarray(dmrs_inits, cp.uint32),
-                  dmrs_base=base, dmrs_layer_symbols=cp.stack(pilot_layers), dmrs=cp.stack(pilots),
+                  dmrs_base=pilot_layers[0].copy(), dmrs_layer_symbols=pilot_layers, dmrs=pilots,
                   data_l=data_l, data_k=data_k,
-                  dmrs_l=pl, dmrs_k=cp.stack(pilot_k),
+                  dmrs_l=pl, dmrs_k=pilot_k,
                   allocation_mask=masks['allocation'], data_mask=masks['data'],
                   reserved_mask=masks['reserved'],
                   dmrs_reserved_mask=masks['dmrs_reserved'], dmrs_mask=dmrs_mask,
@@ -226,17 +226,19 @@ def _transmit(tb, cfg, actual, geom, *, dmrs_boost_db=0.0):
     diagnostics = dict(diagnostics)
     diagnostics.update(direction=actual.direction, modulation=actual.modulation,
                        nof_ports=actual.nof_layers, data_re_per_port=nre,
-                       pilot_re_per_port=int(base.size), data_c_init=init,
+                       pilot_re_per_port=int(pl.size), data_c_init=init,
                        identity_scale=float(scale), data_to_sss_db=0.0, dmrs_to_sss_db=0.0,
                        dmrs_ports=list(range(1000, 1000+actual.nof_layers)) if actual.direction == 'pdsch' else [0],
                        dmrs_boost_db=dmrs_boost_db, dmrs_scale=float(scale) * 10 ** (dmrs_boost_db / 20),
                        vendor_identity_scale=1.0/math.sqrt(actual.nof_layers),
                        precoding=('explicit scaled identity' if cfg.get('precoding_weights') is not None
                                   else 'vendor make_identity: I/sqrt(nof_layers)'),
-                       implementation_revision='group9-dual-backend-tx-v1',
+                       implementation_revision='group9-public-tx-v2',
+                       precoder='precoding.apply_precoding', dmrs_generator='sequences.dmrs_generate',
                        grid_dtype='complex64',
                        bf16_stage='nearest-even per float32 component; complex64 storage',
-                       gold_execution=('GPU GF(2) jumps and warp-parallel recurrence' if GPU else 'CPU Gold recurrence'),
+                       gold_execution='sequences.gold_bits',
+                       scrambler='modulation.Scrambler', mapper='modulation.ModulationMapper',
                        payload_backend=('cupy-cuda' if GPU else 'numpy'),
                        host_payload_fallback=False)
     return TxResult(grid, stages, diagnostics)

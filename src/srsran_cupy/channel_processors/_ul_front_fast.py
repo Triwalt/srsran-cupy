@@ -16,7 +16,7 @@ if GPU:
 else:
     _choose_conv_method = None
 from ._ul_dsp import _RC, _symbol_epochs
-from .modem import bf16_compatible
+from ._public_estimation import estimate as public_estimate
 
 
 def _virtual(edge, at_start):
@@ -36,12 +36,12 @@ def _virtual(edge, at_start):
 
 
 def estimate_ports(grid, cfg, pilots, pl, pk, noise_floor):
-    """在 estimate_channel 的估计流程前增加接收端口维度。
+    """调用 5 号公开估计器，并保留原有逐端口审计阶段。
 
-    FFT 卷积保持 CuPy convolve 的 FFT 长度和运算顺序，所有端口一起变换。
-    若 CuPy 选择直接卷积，则保留逐端口调用，以免改变归约顺序和数值结果。
+    审计阶段沿用原计算顺序；公开接口结果直接驱动均衡与译码。
     """
     ports = cfg.rx_ports
+    public = public_estimate(grid[cp.asarray(ports)], vars(cfg), pilots, noise_floor)
     count, width = len(cfg.dmrs_symbols), cfg.rb_count * 6
     received = grid[cp.asarray(ports)[:, None], pl[None, :], pk[None, :]].reshape(len(ports), count, width)
     reference = pilots.reshape(count, width)
@@ -75,18 +75,15 @@ def estimate_ports(grid, cfg, pilots, pl, pk, noise_floor):
     raw_noise = (cp.sum(cp.abs(residual) ** 2, axis=(1, 2)) / cp.float32(count * width - 1)).astype(cp.float32)
     rsrp = (cp.mean(cp.abs(filtered) ** 2, axis=-1) * cp.mean(pilot_energy)).astype(cp.float32)
     upstream_noise = cp.maximum(raw_noise, rsrp * cp.float32(1e-10))
-    noise = cp.maximum(upstream_noise, cp.float32(noise_floor)).astype(cp.float32)
+    noise = public.noise_variances
+    # 公开接口不暴露 LS/滤波中间量；以上仅独立重算原有审计阶段。
+    # 真正送入后级的信道和噪声均来自公开返回值，不能以私有结果修正。
     frequency = cp.empty((len(ports), width * 2), dtype=cp.complex64)
     frequency[:, ::2] = filtered
     frequency[:, 1:-1:2] = filtered[:, :-1] + (filtered[:, 1:] - filtered[:, :-1]) * cp.float32(.5)
     frequency[:, -1] = filtered[:, -1]
-    h = cp.zeros((len(ports), *grid.shape[1:]), dtype=cp.complex64)
-    k0 = 12 * (cfg.bwp_start_rb + cfg.rb_start)
-    # 分别复现插值响应存储和 CFO 旋转后存储的 BF16 舍入。
-    base = bf16_compatible(frequency)
-    l0, l1 = cfg.start_symbol, cfg.start_symbol + cfg.nof_symbols
-    time_rotations = cp.exp(cp.complex64(2j * math.pi) * epochs[None, l0:l1] * cfo[:, None]).astype(cp.complex64)
-    h[:, l0:l1, k0:k0 + width * 2] = bf16_compatible(time_rotations[:, :, None] * base[:, None, :])
+    h = public.channel_estimates[:, 0]
+    cfo = public.cfo_normalized[:, 0]
     h_before_dc = h.copy()
     if cfg.direction == 'pusch' and cfg.dc_position is not None:
         # DC 只将信道置零；保留 RE 位置及 G，供后续以擦除处理。

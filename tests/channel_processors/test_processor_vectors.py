@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from verify import COUNTS, official, loopback
+from audit_siso import audit, reject_replay
 from fixtures9 import fixture
 from srsran_cupy.common.backend import xp
 from srsran_cupy import channel_processors as sch
@@ -36,9 +37,13 @@ class TestProcessors(unittest.TestCase):
 
     def test_pdsch_peer(self):
         loopback("pdsch")
+        audit("pdsch")
+        reject_replay("pdsch")
 
     def test_pusch_peer(self):
         loopback("pusch")
+        audit("pusch")
+        reject_replay("pusch")
 
 
 def vector_test(direction, index):
