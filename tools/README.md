@@ -1,6 +1,6 @@
 # 统一验证框架
 
-从公共仓库根目录运行。依赖见 [README](../README.md)，公共环境用 Python 3.10。运行前激活对应环境。根目录有 `.venv/bin/activate` 时 worker 会再次激活它以保留设备库设置。板上用现有虚拟环境，源码另行干净检出。无需成员个人目录。
+从公共仓库根目录运行。依赖见 [README](../README.md)，公共环境用 Python 3.10。运行前激活对应环境。根目录有 `.venv/bin/activate` 时 worker 会再次激活它以保留设备库设置。板上使用经过验证的 Jetson 官方配套 CUDA 12.6 虚拟环境，源码另行干净检出。实际依赖、库来源与预验流程见 [Orin CI 运行环境基线](../docs/ci-self-hosted-setup.md#orin-运行环境基线)。无需成员个人目录。
 
 ```bash
 SRSRAN_CUPY_BACKEND=numpy python -m pytest -q -ra -m 'not gpu'

@@ -177,14 +177,16 @@ def gold_bits(c_init, length, offset=0):
 | 环境 | 验收依据 |
 |---|---|
 | 公共 CPU CI | Python 3.10 为必测版本，使用项目统一指定的依赖，无 CUDA 也能完成 CPU 验证。Python 3.8 仅作兼容性提示 |
-| Orin GPU CI | 在 Orin 独立环境中记录实际依赖版本，分别执行 NumPy 和 CuPy 正确性验证 |
-| Orin 正式验收 | Jetson Orin NX，当前基线为 Python 3.10.12、NumPy 1.24.4、CuPy 12.3.0、CUDA 驱动 API 12.6、CUDA 运行时 12.9、pytest 9.2.0 |
+| Orin GPU CI | 在 Orin 独立环境中使用 Jetson 官方配套 CUDA 12.6 运行库，记录实际依赖版本，分别执行 NumPy 和 CuPy 正确性验证 |
+| Orin 正式验收 | Jetson Orin NX，当前基线为 Python 3.10.12、NumPy 1.24.4、CuPy 12.3.0、CUDA 驱动 API 12.6、Jetson 官方 CUDA Runtime 12.6.68、pytest 9.2.0 |
+
+Orin 两种验收环境的 CUDA 运行库来源、cuBLAS/cuBLASLt 和 cuSOLVER 版本、预验流程及迁移后的回归证据见 [CI 部署说明](ci-self-hosted-setup.md#orin-运行环境基线)。迁移前的验收记录保留对应实测环境。
 
 **依赖管理。** 根目录 `pyproject.toml` 统一声明运行和测试依赖，CI 与实机环境分别记录实际安装版本。个人环境中的完整依赖清单不作为项目安装要求。新增公共依赖或提高最低版本时，模块负责人说明用途、兼容性影响和验证结果，由 1 号协调审核后统一调整。
 
 **复测与修复。** 无相应设备的成员可以提交 PR，并注明待测范围。合入后由Orin GPU CI 执行回归，1 号安排 Orin 复测。若出现兼容问题，1 号提供受测提交、复现命令、环境和失败日志，模块负责人修复后提交 PR，再按新提交复测。未复测或未通过的项目保留对应状态。
 
-4 号原包声明 NumPy ≥1.26。本轮在公共 NumPy 1.24.4 实测，结果见[迁移记录](migration.md)。板上使用既有 .venv，依赖变动前记录清单和安装计划，涉及核心版本变更先评审，完成后复查依赖和 GPU 实算。
+4 号原包声明 NumPy ≥1.26。本轮在公共 NumPy 1.24.4 实测，结果见[迁移记录](migration.md)。板上使用经过验证的 Jetson CUDA 虚拟环境，依赖变动前记录清单和安装计划，涉及核心版本变更先评审，完成后复查依赖和 GPU 实算。
 
 ### 3.4 模块接口文档模板
 

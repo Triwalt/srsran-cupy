@@ -18,7 +18,7 @@ SRSRAN_CUPY_BACKEND=numpy python -B tools/orin_ci.py --pytest numpy
 python -B tools/run_tests.py --backend numpy --no-bench
 ```
 
-在已准备好匹配 CUDA 的 CuPy 环境中，先激活环境，再运行以下命令。Orin 正式验收沿用原环境，[合入后正确性回归](docs/ci-self-hosted-setup.md)使用独立环境，启用状态由维护者核实。显式请求 GPU 时必须完成设备实算。运行产物在 `artifacts/`，每次新建目录。注册模块通过统一框架运行，公共测试、联调与框架自测另跑。
+在已准备好匹配 CUDA 的 CuPy 环境中，先激活环境，再运行以下命令。Orin 正式验收和合入后正确性回归使用各自独立的环境，统一采用 Jetson 官方配套 CUDA 12.6 运行库。具体版本与部署预验见 [Orin CI 说明](docs/ci-self-hosted-setup.md#orin-运行环境基线)，启用状态由维护者核实。显式请求 GPU 时必须完成设备实算。运行产物在 `artifacts/`，每次新建目录。注册模块通过统一框架运行，公共测试、联调与框架自测另跑。
 
 ```bash
 python -B tools/run_tests.py --backend both --no-bench
