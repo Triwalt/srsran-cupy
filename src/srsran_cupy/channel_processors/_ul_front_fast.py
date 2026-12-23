@@ -15,10 +15,21 @@ if GPU:
         'complex64 p', 'float32 energy, complex64 conjugate',
         'energy = __fmul_rn(p.real(), p.real()) + __fmul_rn(p.imag(), p.imag());'
         'conjugate = conj(p);', 'group9_pilot_terms')
-    _pilot_residual = cp.ElementwiseKernel(
-        'complex64 y, complex64 predicted', 'complex64 residual, float32 power',
+    _audit_rotation = cp.ElementwiseKernel(
+        'complex64 correlation, float32 epoch, raw float32 epochs, float32 tau',
+        'complex64 rotation',
         '''
-        residual = y - predicted;
+        float phase = atan2f(correlation.imag(), correlation.real());
+        float cfo = phase / (tau * (epochs[1] - epochs[0]));
+        rotation = exp(-complex<float>(0, tau) * epoch * cfo);
+        ''', 'group9_audit_rotation')
+    _pilot_residual = cp.ElementwiseKernel(
+        'complex64 y, complex64 h, complex64 rotation',
+        'complex64 residual, float32 power',
+        '''
+        complex<float> predicted = h * rotation;
+        residual = complex<float>(__fsub_rn(y.real(), predicted.real()),
+                                  __fsub_rn(y.imag(), predicted.imag()));
         power = powf(abs(residual), 2.0f);
         ''', 'group9_pilot_residual')
     _power = cp.ElementwiseKernel(
@@ -165,14 +176,23 @@ def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None,
     else:
         pilot_energy = reference.real * reference.real + reference.imag * reference.imag
         products = received * cp.conj(reference) / pilot_energy
-    if count > 1:
+    if GPU and count > 1:
+        # 保持互相关的求和次序，只合并归约后的逐端口相位运算。
+        correlation = cp.sum(products[:, 1] * cp.conj(products[:, 0]), axis=-1)
+        rotations = _audit_rotation(correlation[:, None], dmrs_epochs, dmrs_epochs,
+                                    cp.float32(2 * math.pi))
+    elif count > 1:
         phase = cp.angle(cp.sum(products[:, 1] * cp.conj(products[:, 0]), axis=-1))
         cfo = (phase / (cp.float32(2 * math.pi) * (dmrs_epochs[1] - dmrs_epochs[0]))).astype(cp.float32)
         rotations = cp.exp(-cp.complex64(2j * math.pi) * dmrs_epochs[None, :] * cfo[:, None]).astype(cp.complex64)
+    if count == 1:
+        # 单符号不估 CFO。保留原来的复乘和带符号零，省去常数数组和共轭核。
+        rotation = cp.complex64(complex(1., -0.))
+        inverse = cp.complex64(1)
     else:
-        # 只有一个导频符号时 CFO 固定为零，保留复指数虚部的负零。
-        rotations = cp.full((len(ports), 1), complex(1., -0.), dtype=cp.complex64)
-    ls = cp.mean(products * rotations[:, :, None], axis=1).astype(cp.complex64)
+        rotation = rotations[:, :, None]
+        inverse = cp.conj(rotation)
+    ls = cp.mean(products * rotation, axis=1).astype(cp.complex64, copy=False)
     nvirtual = 6 if cfg.rb_count == 1 else min(12, half)
     edges = _virtual_edges(ls, nvirtual, geometry)
     enlarged = cp.concatenate((edges[0], ls, edges[1]), axis=1)
@@ -193,16 +213,17 @@ def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None,
         filtered = convolution[:, half + nvirtual:half + nvirtual + width].astype(cp.complex64)
     else:
         filtered = cp.stack([cp.convolve(edge, coefs, 'same')[nvirtual:nvirtual + width]
-                             for edge in enlarged]).astype(cp.complex64)
-    predicted = filtered[:, None, :] * reference * cp.conj(rotations[:, :, None])
+                             for edge in enlarged]).astype(cp.complex64, copy=False)
     if GPU:
-        residual, residual_power = _pilot_residual(received, predicted)
+        residual, residual_power = _pilot_residual(
+            received, filtered[:, None, :] * reference, inverse)
         # 只融合逐点计算，求和与求均值保留 CuPy 的归约顺序。
         raw_noise, upstream_noise, rsrp = _noise_stats(
             cp.sum(residual_power, axis=(1, 2)), cp.float32(count * width - 1),
             cp.mean(_power(filtered), axis=-1), cp.mean(pilot_energy))
         frequency = _interpolate(filtered, width, size=filtered.size * 2).reshape(len(ports), -1)
     else:
+        predicted = filtered[:, None, :] * reference * inverse
         residual = received - predicted
         raw_noise = (cp.sum(cp.abs(residual) ** 2, axis=(1, 2)) / cp.float32(count * width - 1)).astype(cp.float32)
         rsrp = (cp.mean(cp.abs(filtered) ** 2, axis=-1) * cp.mean(pilot_energy)).astype(cp.float32)

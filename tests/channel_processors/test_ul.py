@@ -23,6 +23,37 @@ def fixture(direction, index):
 
 
 class TestUlPrimitives(unittest.TestCase):
+    def test_audit_rotation_and_residual_rounding(self):
+        """用分步运算核对相位旋转和残差，包含单符号与不等间隔导频。"""
+        from types import SimpleNamespace
+        from srsran_cupy.channel_processors._ul_front_fast import _audit_arrays, _audit_constants
+
+        rng = np.random.default_rng(783)
+        for ports, symbols in ((1, (2,)), (2, (0, 7)), (4, (1, 5, 8, 12))):
+            cfg = SimpleNamespace(rx_ports=tuple(range(ports)), rb_count=12,
+                                  numerology=0, dmrs_symbols=symbols)
+            constants = _audit_constants(cfg)
+            epochs = constants[0]
+            shape = (ports, len(symbols), 72)
+            samples = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+            samples[0, :, :2] = [0, complex(-0., -0.)]
+            y = xp.asarray(samples, dtype=xp.complex64)
+            p = xp.asarray(rng.standard_normal(shape[1:]) + 1j * rng.standard_normal(shape[1:]),
+                           dtype=xp.complex64)
+            arrays = _audit_arrays(y, cfg, p, constants)
+            products = y * xp.conj(p) / (p.real * p.real + p.imag * p.imag)
+            tau = xp.float32(2 * np.pi)
+            if len(symbols) == 1:
+                rot = xp.full((ports, 1), complex(1., -0.), dtype=xp.complex64)
+            else:
+                phase = xp.angle(xp.sum(products[:, 1] * xp.conj(products[:, 0]), axis=-1))
+                cfo = phase / (tau * (epochs[1] - epochs[0]))
+                rot = xp.exp(-xp.complex64(2j * np.pi) * epochs[None, :] * cfo[:, None])
+            ls = xp.mean(products * rot[:, :, None], axis=1)
+            predicted = arrays[3][:, None, :] * p * xp.conj(rot[:, :, None])
+            self.assertEqual(to_host(ls).tobytes(), to_host(arrays[2]).tobytes())
+            self.assertEqual(to_host(y - predicted).tobytes(), to_host(arrays[-1]).tobytes())
+
     def test_dl_validation_reductions(self):
         from srsran_cupy.channel_processors.ul import _usable_ls, _usable_channel
         from srsran_cupy.channel_processors.modem import _all_finite, _binary_bits
