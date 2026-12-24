@@ -674,6 +674,12 @@ def read_siso_iq(
         expected_channel=int(cap["settings"]["rx_channel"]),
         sample_rate_hz=int(plan["rate"]),
     )
+    if not rx_audit.get("passed", False) or not rx_audit["continuity"].get("passed", False):
+        raise ValueError(
+            f"SISO RX continuity failed: status={rx_audit['continuity'].get('status')} "
+            f"timestamp_passed={rx_audit['timestamp_continuity']['passed']} "
+            f"sequence_passed={rx_audit['sequence_continuity']['passed']}"
+        )
     step = int(plan["rate"]) // int(plan["fs"])
     iq_bb = dsp.resample_poly(iq_rf, 1, step, backend=dsp_backend)
     audit: dict[str, Any] = {

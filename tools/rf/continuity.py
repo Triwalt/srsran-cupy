@@ -73,6 +73,11 @@ def _signed_mod_diff(a: int, b: int, modulus: int = _DEFAULT_WRAP_MODULUS) -> in
     return diff
 
 
+def _unsigned_mod_diff(prev: int, cur: int, modulus: int = _DEFAULT_WRAP_MODULUS) -> int:
+    """Signed step from ``prev`` to ``cur`` across unsigned ``modulus`` wraparound."""
+    return _signed_mod_diff(cur, prev, modulus)
+
+
 def unpack_header(buf: Any, offset: int = 0) -> dict[str, int]:
     """Unpack a 64-byte DMA block header at ``offset``."""
     magic, typ, channel, samples, seq, ts = HEADER_STRUCT.unpack_from(buf, offset)
@@ -260,6 +265,7 @@ def verify_siso_rx_blocks(
     expected_channel: int,
     sample_rate_hz: int = RATE,
     wrap_modulus: int = _DEFAULT_WRAP_MODULUS,
+    allow_discontinuity: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Verify a single-channel RX DMA byte stream and return contiguous complex64 IQ."""
     _require(_is_int(expected_blocks) and int(expected_blocks) >= 1, "expected_blocks must be >= 1")
@@ -301,24 +307,57 @@ def verify_siso_rx_blocks(
         counts.append(hdr["samples"])
         seqs.append(hdr["seq"])
 
-    continuity = check_block_continuity(
+    ts_cont = check_block_continuity(
         starts,
         counts,
         driver_reported_drops=0,
         has_device_timestamps=True,
         wrap_modulus=wrap_modulus,
     )
-    if not continuity["passed"]:
-        raise ValueError(
-            f"SISO RX timestamp continuity failed: status={continuity['status']} "
-            f"gaps={len(continuity['gaps'])} overlaps={len(continuity['overlaps'])}"
-        )
+    seq_wrap_mod = int(wrap_modulus)
+    seq_discontinuities: list[dict[str, int]] = []
+    for idx in range(len(seqs) - 1):
+        step = _unsigned_mod_diff(seqs[idx], seqs[idx + 1], seq_wrap_mod)
+        if step != 1:
+            seq_discontinuities.append(
+                {"boundary": idx, "from_seq": seqs[idx], "to_seq": seqs[idx + 1], "step": step}
+            )
+    seq_passed = len(seq_discontinuities) == 0
+    seq_cont: dict[str, Any] = {
+        "status": "pass" if seq_passed else "discontinuity",
+        "passed": seq_passed,
+        "wrap_modulus": seq_wrap_mod,
+        "discontinuities": seq_discontinuities,
+    }
+    ts_passed = bool(ts_cont["passed"])
+    all_passed = ts_passed and seq_passed
+    if all_passed:
+        combined_status = "pass"
+    elif not ts_passed:
+        combined_status = str(ts_cont["status"])
+    else:
+        combined_status = "sequence_discontinuity"
+    combined_continuity: dict[str, Any] = {
+        **ts_cont,
+        "status": combined_status,
+        "passed": all_passed,
+        "timestamp_passed": ts_passed,
+        "sequence_passed": seq_passed,
+    }
+    if not all_passed and combined_continuity.get("reason") is None:
+        combined_continuity["reason"] = "sequence_discontinuity"
 
-    seq_discontinuities = [
-        {"boundary": idx, "from_seq": seqs[idx], "to_seq": seqs[idx + 1], "step": seqs[idx + 1] - seqs[idx]}
-        for idx in range(len(seqs) - 1)
-        if seqs[idx + 1] - seqs[idx] != 1
-    ]
+    if not allow_discontinuity:
+        if not ts_passed:
+            raise ValueError(
+                f"SISO RX timestamp continuity failed: status={ts_cont['status']} "
+                f"gaps={len(ts_cont['gaps'])} overlaps={len(ts_cont['overlaps'])}"
+            )
+        if not seq_passed:
+            raise ValueError(
+                f"SISO RX sequence continuity failed: status=sequence_discontinuity "
+                f"discontinuities={len(seq_discontinuities)}"
+            )
 
     iq_i16 = np.ascontiguousarray(blocks[:, HEADER_BYTES:]).view("<i2").reshape(-1, 2)
     clips = int(((iq_i16 == -32768) | (iq_i16 == 32767)).sum())
@@ -339,11 +378,14 @@ def verify_siso_rx_blocks(
         "timestamp_last": starts[-1],
         "seq_first": seqs[0],
         "seq_last": seqs[-1],
+        "passed": all_passed,
+        "timestamp_continuity": ts_cont,
+        "sequence_continuity": seq_cont,
         "seq_discontinuities": seq_discontinuities,
         "clips": clips,
         "peak": peak,
         "component_rms": component_rms,
-        "continuity": continuity,
+        "continuity": combined_continuity,
     }
     return iq, audit
 
@@ -458,7 +500,7 @@ def analyze_and_split(
                 prev_h = prev_hdrs[slot]
                 gap_samples = _signed_mod_diff(h["ts"], prev_h["ts"]) - n_i
                 gap_ms = gap_samples / rate_i * 1000.0
-                seq_step = h["seq"] - prev_h["seq"]
+                seq_step = _unsigned_mod_diff(prev_h["seq"], h["seq"], _DEFAULT_WRAP_MODULUS)
             ch_entries.append(
                 {
                     "chan": h["channel"],

@@ -789,3 +789,109 @@ def test_require_cupy_rejects_numpy_backend(monkeypatch):
     monkeypatch.setenv("SRSRAN_CUPY_BACKEND", "numpy")
     with pytest.raises(RuntimeError, match="SRSRAN_CUPY_BACKEND=cupy"):
         siso.require_cupy()
+
+
+def test_read_siso_iq_rejects_sequence_jump_before_baseband(tmp_path, monkeypatch):
+    rate = 256_000
+    n_blocks = 2
+    n_samples = rate // 2000  # 128
+    ch = 0
+    slot_size = continuity.HEADER_BYTES + 4 * n_samples
+    rx_buf = bytearray(n_blocks * slot_size)
+    for idx, seq in enumerate((10, 12)):
+        continuity.HEADER_STRUCT.pack_into(
+            rx_buf,
+            idx * slot_size,
+            continuity.HEADER_MAGIC,
+            continuity.HEADER_TYPE,
+            ch,
+            n_samples,
+            seq,
+            idx * n_samples,
+        )
+    (tmp_path / "rx.bin").write_bytes(rx_buf)
+    (tmp_path / "tx.ci16").write_bytes(b"\x00" * 16)
+    plan = {"rate": rate, "fs": rate, "tx": siso.file_sha256(tmp_path / "tx.ci16")}
+    siso.write_json(tmp_path / "plan.json", plan)
+    cap = {
+        "mode": "stub",
+        "plan": siso.file_sha256(tmp_path / "plan.json"),
+        "settings": {"rx_channel": ch},
+    }
+    dev = {
+        "passed": True,
+        "tx_mode": "stub",
+        "samples_per_block": n_samples,
+        "rx_blocks": n_blocks,
+        "num_blocks": n_blocks,
+        "dropped_blocks": 0,
+        "tx_timeout_count": 0,
+    }
+    siso.write_json(tmp_path / "capture.json", cap)
+    siso.write_json(tmp_path / "device.json", dev)
+    siso.write_json(
+        tmp_path / "status.json",
+        {
+            "code": 0,
+            "files": {
+                "capture.json": siso.file_sha256(tmp_path / "capture.json"),
+                "device.json": siso.file_sha256(tmp_path / "device.json"),
+                "rx.bin": siso.file_sha256(tmp_path / "rx.bin"),
+            },
+        },
+    )
+
+    def _fail_resample(*_args, **_kwargs):
+        raise AssertionError("resample_poly must not run when sequence continuity fails")
+
+    monkeypatch.setattr(dsp, "resample_poly", _fail_resample)
+    with pytest.raises(ValueError, match="sequence continuity"):
+        siso.read_siso_iq(tmp_path, plan)
+
+
+def test_acquire_burst_anchor_diagnostics_and_complete_cycles():
+    fs = 7_680_000
+    n = fs // 1000  # 7680
+    count = 25
+    period = 2 * n * count  # 50 ms
+    total_samples = 104 * n  # 104 ms
+    origin = n // 2  # 0.5 ms (3840)
+    amplitude = 4.0
+    x = np.zeros(total_samples, dtype=np.complex64)
+
+    # Cycle 0: only preamble IDs 6..24 present (0..5 missing).
+    for i in range(6, count):
+        pre = framing.marker(i, fs, narrowband=False) * amplitude
+        pos = origin + 2 * n * i
+        x[pos : pos + len(pre)] = pre
+    # Cycle 1: complete (IDs 0..24 present).
+    for i in range(count):
+        pre = framing.marker(i, fs, narrowband=False) * amplitude
+        pos = origin + period + 2 * n * i
+        x[pos : pos + len(pre)] = pre
+
+    plan = {"fs": fs, "count": count, "narrowband_training": False, "training_amplitude": amplitude}
+    acqs = framing.acquire_burst(x, plan)
+    assert len(acqs) == count
+    assert all(a["first_hit_id"] == 6 for a in acqs)
+    assert all(a["raw_anchor"] == origin for a in acqs)
+    assert all(a["mod_anchor"] == origin for a in acqs)
+    assert all(acqs[i]["synced"] is False for i in range(6))
+    assert all(acqs[i]["synced"] is True for i in range(6, count))
+
+    diag = framing.diagnose_complete_cycles(x, plan)
+    assert diag["first_hit_id"] == 6
+    assert diag["raw_anchor"] == origin
+    assert diag["mod_anchor"] == origin
+    assert diag["period_samples"] == period
+    assert len(diag["cycles"]) == 2
+    assert diag["cycles"][0]["cycle_index"] == 0
+    assert diag["cycles"][0]["cycle_origin"] == origin
+    assert diag["cycles"][0]["locked_count"] == 19
+    assert diag["cycles"][0]["total_count"] == 25
+    assert diag["cycles"][0]["locked_ids"] == list(range(6, 25))
+    assert diag["cycles"][1]["cycle_index"] == 1
+    assert diag["cycles"][1]["cycle_origin"] == origin + period
+    assert diag["cycles"][1]["locked_count"] == 25
+    assert diag["cycles"][1]["total_count"] == 25
+    assert diag["cycles"][1]["locked_ids"] == list(range(25))

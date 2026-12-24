@@ -318,6 +318,172 @@ def test_mimo_fail_fast_validation_no_partial_artifacts(tmp_path):
     assert not out4.exists()
 
 
+def test_ota_matrix_completeness_and_empty_plan_guards(tmp_path):
+    # Empty rounds and empty backoff lists must fail before creating out_dir.
+    for bad_name, bad_cfg in (
+        (
+            "zero_rounds",
+            {
+                "rounds": 0,
+                "pdsch": {"config_name": "pdsch", "lo": 2_450_000_000, "back": [0.0]},
+                "pusch": {"config_name": "pusch_tpmi0", "lo": 2_440_000_000, "back": []},
+            },
+        ),
+        (
+            "empty_backs",
+            {
+                "rounds": 1,
+                "pdsch": {"config_name": "pdsch", "lo": 2_450_000_000, "back": []},
+                "pusch": {"config_name": "pusch_tpmi0", "lo": 2_440_000_000, "back": []},
+            },
+        ),
+    ):
+        cfg_path = tmp_path / f"{bad_name}.json"
+        cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+        bad_out = tmp_path / f"out_{bad_name}"
+        with pytest.raises(ValueError):
+            mimo.run_ota_matrix(cfg_path, bad_out, mode="sim", min_free_gb=0.0)
+        assert not bad_out.exists()
+
+    # Reproduce 1 round, pdsch.back=[0, 1, 2], pusch.back=[] (3 jobs, 15 TB).
+    matrix_cfg = {
+        "rounds": 1,
+        "max_seconds": 300,
+        "att_db": 10.0,
+        "gain_db": 26.0,
+        "peak": 3072,
+        "warm": 2,
+        "count": 42,
+        "shuffle_seed": 760_000,
+        "base_seed": 4_000_000,
+        "pdsch": {"config_name": "pdsch", "lo": 2_450_000_000, "back": [0.0, 1.0, 2.0]},
+        "pusch": {"config_name": "pusch_tpmi0", "lo": 2_440_000_000, "back": []},
+    }
+    matrix_path = tmp_path / "matrix_3.json"
+    matrix_path.write_text(json.dumps(matrix_cfg), encoding="utf-8")
+
+    # Disk-low abort records terminal execution summary before raising.
+    disk_out = tmp_path / "sweep_disk_low"
+    with pytest.raises(ValueError, match="insufficient disk space"):
+        mimo.run_ota_matrix(matrix_path, disk_out, mode="sim", min_free_gb=1e9)
+    disk_summary = json.loads((disk_out / "sweep_summary.json").read_text(encoding="utf-8"))
+    assert disk_summary["planned_jobs"] == 3
+    assert disk_summary["executed_jobs"] == 0
+    assert disk_summary["completed_jobs"] == 0
+    assert disk_summary["invalid_jobs"] == 0
+    assert disk_summary["unexecuted_jobs"] == 3
+    assert disk_summary["stopped_early"] is True
+    assert disk_summary["stopped_reason"] == "disk_low"
+
+    out_dir = tmp_path / "sweep_3"
+    sweep = mimo.run_ota_matrix(matrix_path, out_dir, mode="sim", min_free_gb=0.0)
+    assert sweep["planned_jobs"] == 3
+    assert sweep["executed_jobs"] == 3
+    assert sweep["completed_jobs"] == 3
+    assert sweep["invalid_jobs"] == 0
+    assert sweep["unexecuted_jobs"] == 0
+    assert sweep["stopped_early"] is False
+    assert sweep["stopped_reason"] is None
+
+    jobs = json.loads((out_dir / "jobs.json").read_text(encoding="utf-8"))
+
+    # Missing middle job #2 while job #3 still exists must be rejected.
+    mid_gap = tmp_path / "sweep_mid_gap"
+    shutil.copytree(out_dir, mid_gap)
+    shutil.rmtree(mid_gap / "formal" / f"{jobs[1]['config_name']}-{jobs[1]['seed']}")
+    with pytest.raises(ValueError, match="before later existing"):
+        mimo.evaluate_ota_matrix(mid_gap, bootstrap_samples=100)
+
+    # Missing trailing job #3 with stopped_reason=None must be rejected.
+    trail_unstopped = tmp_path / "sweep_trail_unstopped"
+    shutil.copytree(out_dir, trail_unstopped)
+    shutil.rmtree(trail_unstopped / "formal" / f"{jobs[2]['config_name']}-{jobs[2]['seed']}")
+    with pytest.raises(ValueError, match="no early stop"):
+        mimo.evaluate_ota_matrix(trail_unstopped, bootstrap_samples=100)
+
+    # Legitimate early stop with matching executed_jobs=2 must pass and expose counts.
+    early_stop = tmp_path / "sweep_early_stop"
+    shutil.copytree(out_dir, early_stop)
+    shutil.rmtree(early_stop / "formal" / f"{jobs[2]['config_name']}-{jobs[2]['seed']}")
+    summary_path = early_stop / "sweep_summary.json"
+    summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary_data.update(
+        completed=2,
+        invalid=0,
+        planned_jobs=3,
+        executed_jobs=2,
+        completed_jobs=2,
+        invalid_jobs=0,
+        unexecuted_jobs=1,
+        stopped_early=True,
+        stopped_reason="max_seconds",
+    )
+    summary_path.write_text(json.dumps(summary_data), encoding="utf-8")
+    eval_partial = mimo.evaluate_ota_matrix(early_stop, bootstrap_samples=100)
+    assert eval_partial["planned_jobs"] == 3
+    assert eval_partial["executed_jobs"] == 2
+    assert eval_partial["completed_jobs"] == 2
+    assert eval_partial["invalid_jobs"] == 0
+    assert eval_partial["unexecuted_jobs"] == 1
+    assert eval_partial["stopped_early"] is True
+    assert eval_partial["stopped_reason"] == "max_seconds"
+    assert eval_partial["records_count"] == 10
+
+
+def test_validate_ota_matrix_plan_rounds_401_and_conflicts(tmp_path):
+    rounds = 401
+    base_seed = 1_000_000
+    seed_stride = max(2000, rounds * mimo.BURST_TBS)
+    jobs_ok = []
+    for r in range(rounds):
+        for k in (0, 1):
+            jobs_ok.append(
+                {
+                    "r": r,
+                    "k": k,
+                    "d": "pdsch",
+                    "config_name": "pdsch",
+                    "seed": base_seed + k * seed_stride + r * mimo.BURST_TBS,
+                }
+            )
+    # (k=0, r=400) ends at base+2004; (k=1, r=0) starts at base+2005.
+    assert base_seed + 400 * mimo.BURST_TBS < base_seed + seed_stride
+    mimo.validate_ota_matrix_plan(jobs_ok, tmp_path / "fresh_out")
+
+    # Old fixed stride=2000 collides (k=0, r=400) and (k=1, r=0) even across different configs.
+    jobs_overlap = [
+        {"r": 400, "k": 0, "d": "pdsch", "config_name": "pdsch", "seed": base_seed + 400 * mimo.BURST_TBS},
+        {"r": 0, "k": 1, "d": "pusch", "config_name": "pusch_tpmi0", "seed": base_seed + 2000},
+    ]
+    with pytest.raises(ValueError, match="overlapping payload seed intervals"):
+        mimo.validate_ota_matrix_plan(jobs_overlap, tmp_path / "fresh_overlap")
+
+    # Partial payload seed interval overlap (distinct seeds/directories) must also be rejected.
+    jobs_partial_overlap = [
+        {"r": 0, "k": 0, "d": "pdsch", "config_name": "pdsch", "seed": 6000},
+        {"r": 0, "k": 1, "d": "pdsch", "config_name": "pdsch", "seed": 6003},
+    ]
+    with pytest.raises(ValueError, match="overlapping payload seed intervals"):
+        mimo.validate_ota_matrix_plan(jobs_partial_overlap, tmp_path / "fresh_partial_overlap")
+
+    # Duplicate planned job directory must be rejected.
+    jobs_dup = [
+        {"r": 0, "k": 0, "d": "pdsch", "config_name": "pdsch", "seed": 5000},
+        {"r": 1, "k": 0, "d": "pdsch", "config_name": "pdsch", "seed": 5000},
+    ]
+    with pytest.raises(ValueError, match="duplicate planned job directory"):
+        mimo.validate_ota_matrix_plan(jobs_dup, tmp_path / "fresh_dup")
+
+    # Pre-existing non-empty out_dir must be rejected without modifying contents.
+    non_empty = tmp_path / "existing_non_empty"
+    non_empty.mkdir()
+    marker = non_empty / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty output directory"):
+        mimo.validate_ota_matrix_plan(jobs_ok[:2], non_empty)
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+
 def test_evaluate_ota_matrix_uses_plan_tbs_bits(tmp_path):
     seed = 5000
     custom_tbs_bits = 400

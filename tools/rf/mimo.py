@@ -136,6 +136,7 @@ __all__ = [
     "run_mimo_probe",
     "run_ota_matrix",
     "summarize_mimo_batch",
+    "validate_ota_matrix_plan",
 ]
 
 
@@ -2187,6 +2188,90 @@ def _is_transient_capture_error(exc: Exception) -> bool:
     return any(tok in msg for tok in _TRANSIENT_CAPTURE_ERRORS)
 
 
+def _matrix_job_dir(formal_dir: Path, config_name: str, seed: int) -> Path:
+    return formal_dir / f"{config_name}-{seed}"
+
+
+def validate_ota_matrix_plan(
+    jobs: Sequence[Mapping[str, Any]],
+    out_dir: Path | str,
+    *,
+    burst_tbs: int = BURST_TBS,
+) -> None:
+    """Validate planned OTA matrix jobs for collisions and non-empty ``out_dir`` reuse."""
+    _require(_is_strict_int(burst_tbs) and burst_tbs >= 1, f"burst_tbs must be >= 1, got {burst_tbs!r}")
+    _require(len(jobs) > 0, "OTA matrix plan must contain at least one job")
+
+    out_root = Path(out_dir)
+    if out_root.exists():
+        _require(out_root.is_dir(), f"output path exists and is not a directory: {out_root}")
+        _require(
+            not any(out_root.iterdir()),
+            f"refusing to reuse non-empty output directory: {out_root}",
+        )
+
+    formal_dir = out_root / "formal"
+    seen_dirs: dict[Path, int] = {}
+    intervals: list[tuple[int, int, int]] = []
+    for idx, job in enumerate(jobs):
+        seed = job.get("seed")
+        _require(_is_strict_int(seed), f"job[{idx}] seed must be an integer, got {seed!r}")
+        config_name = str(job.get("config_name", "")).strip()
+        _require(bool(config_name), f"job[{idx}] config_name must be non-empty")
+        job_dir = _matrix_job_dir(formal_dir, config_name, seed)
+        if job_dir in seen_dirs:
+            raise ValueError(
+                f"duplicate planned job directory {job_dir} for jobs {seen_dirs[job_dir]} and {idx}"
+            )
+        if job_dir.exists():
+            raise ValueError(f"planned job directory already exists: {job_dir}")
+        seen_dirs[job_dir] = idx
+        intervals.append((seed, seed + burst_tbs - 1, idx))
+
+    intervals.sort()
+    for (prev_start, prev_end, prev_idx), (cur_start, cur_end, cur_idx) in zip(intervals, intervals[1:]):
+        if cur_start <= prev_end:
+            raise ValueError(
+                f"overlapping payload seed intervals between job {prev_idx} "
+                f"[{prev_start}, {prev_end}] and job {cur_idx} [{cur_start}, {cur_end}]"
+            )
+
+
+def _build_ota_matrix_summary(
+    *,
+    mode: str,
+    revision: str,
+    backend: str,
+    planned_jobs: int,
+    completed: int,
+    invalid: int,
+    stopped_reason: Optional[str],
+    out_root: Path,
+    stop_detail: Optional[str] = None,
+) -> dict[str, Any]:
+    executed = completed + invalid
+    result: dict[str, Any] = {
+        "schema_version": 1,
+        "mode": mode,
+        "revision": revision,
+        "backend": backend,
+        "jobs_total": planned_jobs,
+        "completed": completed,
+        "invalid": invalid,
+        "planned_jobs": planned_jobs,
+        "executed_jobs": executed,
+        "completed_jobs": completed,
+        "invalid_jobs": invalid,
+        "unexecuted_jobs": planned_jobs - executed,
+        "stopped_early": stopped_reason is not None,
+        "stopped_reason": stopped_reason,
+        "out_dir": str(out_root),
+    }
+    if stop_detail is not None:
+        result["stop_detail"] = stop_detail
+    return result
+
+
 def run_ota_matrix(
     matrix_path: Path | str,
     out_dir: Path | str,
@@ -2210,7 +2295,9 @@ def run_ota_matrix(
         _require(not confirm_ota_mimo, "confirm_ota_mimo is invalid in sim mode")
 
     cfg = json.loads(Path(matrix_path).read_text(encoding="utf-8"))
-    rounds = int(cfg["rounds"])
+    raw_rounds = cfg["rounds"]
+    _require(_is_strict_int(raw_rounds) and raw_rounds >= 1, f"rounds must be a positive integer, got {raw_rounds!r}")
+    rounds = raw_rounds
     max_seconds = float(cfg.get("max_seconds", 86_400.0))
     att_db = float(cfg.get("att_db", 10.0))
     gain_db = float(cfg.get("gain_db", DEFAULT_GAIN_DB))
@@ -2226,27 +2313,15 @@ def run_ota_matrix(
     pusch_cfg_name = str(cfg["pusch"].get("config_name", "pusch_tpmi0"))
     _require(pdsch_cfg_name in MIMO_CONFIGS and pusch_cfg_name in MIMO_CONFIGS, "invalid config_name in matrix")
 
-    srs = _load_srs(root)
-    revision = _check_revision(srs.root, expected_revision)
-    if mode == "ota":
-        _require(
-            srs.backend == "cupy" and srs.gpu,
-            f"OTA matrix sweep requires active CuPy GPU backend, got backend={srs.backend!r}, gpu={srs.gpu}",
-        )
-
-    out_root = Path(out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-    formal_dir = out_root / "formal"
-    formal_dir.mkdir(exist_ok=True)
-    siso.write_json(out_root / "matrix.json", cfg, overwrite=True)
-
     combos: list[dict[str, Any]] = []
     for back in pdsch_backs:
         combos.append({"d": "pdsch", "config_name": pdsch_cfg_name, "lo": int(cfg["pdsch"]["lo"]), "back": back})
     for back in pusch_backs:
         combos.append({"d": "pusch", "config_name": pusch_cfg_name, "lo": int(cfg["pusch"]["lo"]), "back": back})
     n_per_round = len(combos)
+    _require(n_per_round > 0, "OTA matrix must define at least one pdsch or pusch backoff level")
 
+    seed_stride = max(2000, rounds * BURST_TBS)
     jobs: list[dict[str, Any]] = []
     for r in range(rounds):
         order = list(range(n_per_round))
@@ -2259,88 +2334,113 @@ def run_ota_matrix(
                     "k": k,
                     "d": entry["d"],
                     "config_name": entry["config_name"],
-                    "seed": base_seed + k * 2000 + r * BURST_TBS,
+                    "seed": base_seed + k * seed_stride + r * BURST_TBS,
                     "lo": entry["lo"],
                     "back": entry["back"],
                 }
             )
+
+    out_root = Path(out_dir)
+    validate_ota_matrix_plan(jobs, out_root, burst_tbs=BURST_TBS)
+
+    srs = _load_srs(root)
+    revision = _check_revision(srs.root, expected_revision)
+    if mode == "ota":
+        _require(
+            srs.backend == "cupy" and srs.gpu,
+            f"OTA matrix sweep requires active CuPy GPU backend, got backend={srs.backend!r}, gpu={srs.gpu}",
+        )
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    formal_dir = out_root / "formal"
+    formal_dir.mkdir(exist_ok=True)
+    siso.write_json(out_root / "matrix.json", cfg, overwrite=True)
     siso.write_json(out_root / "jobs.json", jobs, overwrite=True)
 
     origin_t = time.monotonic()
     completed = 0
     invalid = 0
     stopped_reason: Optional[str] = None
-    for i, job in enumerate(jobs):
-        elapsed = time.monotonic() - origin_t
-        if i % n_per_round == 0 and i >= n_per_round * 5 and elapsed * (1.0 + n_per_round / i) > max_seconds:
-            stopped_reason = "time_guard"
-            break
-        if elapsed > max_seconds:
-            stopped_reason = "time_limit"
-            break
-        free_bytes = shutil.disk_usage(out_root).free
-        _require(
-            free_bytes > min_free_gb * (1024**3),
-            f"insufficient disk space under {out_root}: {free_bytes / (1024**3):.2f} GiB <= {min_free_gb} GiB",
-        )
+    stop_detail: Optional[str] = None
+    completed_loop = False
+    try:
+        for i, job in enumerate(jobs):
+            elapsed = time.monotonic() - origin_t
+            if i % n_per_round == 0 and i >= n_per_round * 5 and elapsed * (1.0 + n_per_round / i) > max_seconds:
+                stopped_reason = "max_seconds"
+                stop_detail = "time_guard"
+                break
+            if elapsed > max_seconds:
+                stopped_reason = "max_seconds"
+                stop_detail = "time_limit"
+                break
+            free_bytes = shutil.disk_usage(out_root).free
+            if free_bytes <= min_free_gb * (1024**3):
+                stopped_reason = "disk_low"
+                raise ValueError(
+                    f"insufficient disk space under {out_root}: {free_bytes / (1024**3):.2f} GiB <= {min_free_gb} GiB"
+                )
 
-        job_dir = formal_dir / f"{job['config_name']}-{job['seed']}"
-        try:
-            res = run_mimo_config(
-                mode,
-                job["config_name"],
-                job_dir,
-                seed=int(job["seed"]),
-                lo_hz=int(job["lo"]),
-                att_db=att_db,
-                gain_db=gain_db,
-                peak=peak,
-                backoff=float(job["back"]),
-                lib_path=lib_path,
-                confirm_ota_mimo=confirm_ota_mimo,
-                warm=warm,
-                count=count,
-                keep_raw=True,
-                expected_revision=revision,
-                root=srs.root,
-                backend=backend,
+            job_dir = _matrix_job_dir(formal_dir, str(job["config_name"]), int(job["seed"]))
+            try:
+                res = run_mimo_config(
+                    mode,
+                    job["config_name"],
+                    job_dir,
+                    seed=int(job["seed"]),
+                    lo_hz=int(job["lo"]),
+                    att_db=att_db,
+                    gain_db=gain_db,
+                    peak=peak,
+                    backoff=float(job["back"]),
+                    lib_path=lib_path,
+                    confirm_ota_mimo=confirm_ota_mimo,
+                    warm=warm,
+                    count=count,
+                    keep_raw=True,
+                    expected_revision=revision,
+                    root=srs.root,
+                    backend=backend,
+                )
+            except Exception as exc:
+                if not _is_transient_capture_error(exc):
+                    raise
+                job_dir.mkdir(parents=True, exist_ok=True)
+                siso.write_json(job_dir / "invalid.json", {"error": str(exc)}, overwrite=True)
+                invalid += 1
+                if invalid >= max_invalid:
+                    stopped_reason = "max_invalid"
+                    raise
+                continue
+
+            _require(not any(res["device"]["clips"]), f"clipping detected in {job_dir}: {res['device']['clips']}")
+            rows = res["rows"]
+            keep = (
+                job["r"] in (0, rounds - 1)
+                or (job["r"] % 40 == 20 and any(not a.get("ok") for a in rows))
+                or not bool(rows[0].get("synced"))
             )
-        except Exception as exc:
-            if not _is_transient_capture_error(exc):
-                raise
-            job_dir.mkdir(parents=True, exist_ok=True)
-            siso.write_json(job_dir / "invalid.json", {"error": str(exc)}, overwrite=True)
-            invalid += 1
-            if invalid >= max_invalid:
-                raise
-            continue
-
-        _require(not any(res["device"]["clips"]), f"clipping detected in {job_dir}: {res['device']['clips']}")
-        rows = res["rows"]
-        keep = (
-            job["r"] in (0, rounds - 1)
-            or (job["r"] % 40 == 20 and any(not a.get("ok") for a in rows))
-            or not bool(rows[0].get("synced"))
-        )
-        if not keep:
-            for fname in ("tx.ci16", "rx_raw.bin"):
-                fpath = job_dir / fname
-                if fpath.is_file():
-                    fpath.unlink()
-        completed += 1
-
-    result = {
-        "schema_version": 1,
-        "mode": mode,
-        "revision": revision,
-        "backend": srs.backend,
-        "jobs_total": len(jobs),
-        "completed": completed,
-        "invalid": invalid,
-        "stopped_reason": stopped_reason,
-        "out_dir": str(out_root),
-    }
-    siso.write_json(out_root / "sweep_summary.json", result, overwrite=True)
+            if not keep:
+                for fname in ("tx.ci16", "rx_raw.bin"):
+                    fpath = job_dir / fname
+                    if fpath.is_file():
+                        fpath.unlink()
+            completed += 1
+        completed_loop = True
+    finally:
+        if completed_loop or stopped_reason is not None:
+            result = _build_ota_matrix_summary(
+                mode=mode,
+                revision=revision,
+                backend=srs.backend,
+                planned_jobs=len(jobs),
+                completed=completed,
+                invalid=invalid,
+                stopped_reason=stopped_reason,
+                out_root=out_root,
+                stop_detail=stop_detail,
+            )
+            siso.write_json(out_root / "sweep_summary.json", result, overwrite=True)
     return result
 
 
@@ -2364,8 +2464,108 @@ def evaluate_ota_matrix(
     base = Path(root)
     jobs = json.loads((base / "jobs.json").read_text(encoding="utf-8"))
     cfg = json.loads((base / "matrix.json").read_text(encoding="utf-8"))
+    _require(isinstance(jobs, list) and len(jobs) > 0, "jobs.json must contain a non-empty list of planned jobs")
     formal_dir = base / "formal"
 
+    resolved_dirs: list[Optional[Path]] = []
+    present_indices: list[int] = []
+    missing_indices: list[int] = []
+    for i, job in enumerate(jobs):
+        d = str(job["d"])
+        seed = int(job["seed"])
+        config_name = str(job.get("config_name", "pdsch" if d == "pdsch" else "pusch_tpmi0"))
+        job_dir = _matrix_job_dir(formal_dir, config_name, seed)
+        if job_dir.exists():
+            resolved_dirs.append(job_dir)
+            present_indices.append(i)
+        else:
+            alt_dir = _matrix_job_dir(formal_dir, d, seed)
+            if alt_dir.exists():
+                resolved_dirs.append(alt_dir)
+                present_indices.append(i)
+            else:
+                resolved_dirs.append(None)
+                missing_indices.append(i)
+
+    if missing_indices and present_indices and missing_indices[0] < present_indices[-1]:
+        gap_missing = [idx for idx in missing_indices if idx < present_indices[-1]]
+        later_present = [idx for idx in present_indices if idx > gap_missing[0]]
+        raise ValueError(
+            f"missing matrix job director(y/ies) before later existing job(s): "
+            f"missing={gap_missing}, later_present={later_present}"
+        )
+
+    present_count = len(present_indices)
+    summary_path = base / "sweep_summary.json"
+    summary_data: Optional[dict[str, Any]] = None
+    if summary_path.is_file():
+        loaded_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        _require(isinstance(loaded_summary, dict), f"{summary_path} must contain a JSON object")
+        summary_data = loaded_summary
+
+    stopped_reason: Optional[str] = None
+    stopped_early = False
+    if summary_data is not None:
+        stopped_reason = summary_data.get("stopped_reason")
+        if "stopped_early" in summary_data:
+            _require(isinstance(summary_data["stopped_early"], bool), "sweep_summary.json stopped_early must be boolean")
+            stopped_early = summary_data["stopped_early"]
+            _require(
+                stopped_early == (stopped_reason is not None),
+                f"inconsistent early-stop fields in {summary_path}: "
+                f"stopped_early={stopped_early}, stopped_reason={stopped_reason!r}",
+            )
+        else:
+            stopped_early = stopped_reason is not None
+
+        planned_val = summary_data.get("planned_jobs", summary_data.get("jobs_total"))
+        if planned_val is not None:
+            _require(
+                _is_strict_int(planned_val) and planned_val == len(jobs),
+                f"planned_jobs mismatch in {summary_path}: got {planned_val!r}, expected {len(jobs)}",
+            )
+
+    if present_count < len(jobs):
+        if summary_data is None:
+            raise ValueError(
+                f"incomplete matrix sweep: {present_count}/{len(jobs)} jobs present "
+                f"(missing trailing {missing_indices}) without sweep_summary.json early-stop record"
+            )
+        if stopped_reason is None or not stopped_early:
+            raise ValueError(
+                f"incomplete matrix sweep: {present_count}/{len(jobs)} jobs present "
+                f"(missing trailing {missing_indices}), but sweep_summary.json records no early stop"
+            )
+        sum_completed = summary_data.get("completed_jobs", summary_data.get("completed"))
+        sum_invalid = summary_data.get("invalid_jobs", summary_data.get("invalid"))
+        sum_executed = summary_data.get("executed_jobs")
+        _require(
+            sum_executed is not None or (sum_completed is not None and sum_invalid is not None),
+            f"sweep_summary.json missing executed job counts for partial matrix validation",
+        )
+        if sum_executed is not None:
+            _require(
+                _is_strict_int(sum_executed) and sum_executed == present_count,
+                f"executed_jobs mismatch in {summary_path}: got {sum_executed!r}, present={present_count}",
+            )
+        if sum_completed is not None and sum_invalid is not None:
+            _require(
+                _is_strict_int(sum_completed)
+                and _is_strict_int(sum_invalid)
+                and sum_completed + sum_invalid == present_count,
+                f"completed+invalid mismatch in {summary_path}: "
+                f"{sum_completed!r}+{sum_invalid!r} != present={present_count}",
+            )
+        sum_unexecuted = summary_data.get("unexecuted_jobs")
+        if sum_unexecuted is not None:
+            _require(
+                _is_strict_int(sum_unexecuted) and sum_unexecuted == len(jobs) - present_count,
+                f"unexecuted_jobs mismatch in {summary_path}: "
+                f"got {sum_unexecuted!r}, expected {len(jobs) - present_count}",
+            )
+
+    raw_cfg_rounds = cfg.get("rounds", 0)
+    seed_stride = max(2000, (raw_cfg_rounds if _is_strict_int(raw_cfg_rounds) and raw_cfg_rounds > 0 else 0) * BURST_TBS)
     records: list[dict[str, Any]] = []
     invalid_rows: list[dict[str, Any]] = []
     deltas: dict[int, int] = {}
@@ -2373,20 +2573,20 @@ def evaluate_ota_matrix(
     combo_meta: dict[int, tuple[str, float, int]] = {}
     combo_tbs_bits: dict[int, int] = {}
 
-    for i, job in enumerate(jobs):
+    for i in present_indices:
+        job = jobs[i]
         d = str(job["d"])
         seed = int(job["seed"])
         k_idx = int(job["k"])
-        config_name = str(job.get("config_name", "pdsch" if d == "pdsch" else "pusch_tpmi0"))
-        combo_meta.setdefault(k_idx, (d, float(job["back"]), int(cfg.get("base_seed", 1_000_000)) + 2000 * k_idx))
+        combo_seed0 = (
+            seed - int(job["r"]) * BURST_TBS
+            if _is_strict_int(job.get("r"))
+            else int(cfg.get("base_seed", 1_000_000)) + seed_stride * k_idx
+        )
+        combo_meta.setdefault(k_idx, (d, float(job["back"]), combo_seed0))
 
-        job_dir = formal_dir / f"{config_name}-{seed}"
-        if not job_dir.exists():
-            alt_dir = formal_dir / f"{d}-{seed}"
-            if alt_dir.exists():
-                job_dir = alt_dir
-            else:
-                break
+        job_dir = resolved_dirs[i]
+        assert job_dir is not None
 
         inv_path = job_dir / "invalid.json"
         if inv_path.is_file():
@@ -2535,8 +2735,30 @@ def evaluate_ota_matrix(
             }
         )
 
+    completed_count = present_count - len(invalid_rows)
+    if summary_data is not None:
+        sum_completed = summary_data.get("completed_jobs", summary_data.get("completed"))
+        sum_invalid = summary_data.get("invalid_jobs", summary_data.get("invalid"))
+        if sum_completed is not None:
+            _require(
+                _is_strict_int(sum_completed) and sum_completed == completed_count,
+                f"completed_jobs mismatch in {summary_path}: got {sum_completed!r}, actual={completed_count}",
+            )
+        if sum_invalid is not None:
+            _require(
+                _is_strict_int(sum_invalid) and sum_invalid == len(invalid_rows),
+                f"invalid_jobs mismatch in {summary_path}: got {sum_invalid!r}, actual={len(invalid_rows)}",
+            )
+
     _write_csv(base / "quality.csv", quality_rows)
     return {
+        "planned_jobs": len(jobs),
+        "executed_jobs": present_count,
+        "completed_jobs": completed_count,
+        "invalid_jobs": len(invalid_rows),
+        "unexecuted_jobs": len(jobs) - present_count,
+        "stopped_early": stopped_early,
+        "stopped_reason": stopped_reason,
         "records_count": len(records),
         "invalid_count": len(invalid_rows),
         "unique_payloads": len(seen_payloads),

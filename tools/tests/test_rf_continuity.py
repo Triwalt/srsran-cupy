@@ -125,6 +125,132 @@ def test_verify_siso_rx_blocks_valid_and_errors():
         )
 
 
+def test_verify_siso_rx_blocks_sequence_jump_and_64bit_wraparound():
+    n_samples, ch = 128, 0
+    slot_size = continuity.HEADER_BYTES + 4 * n_samples
+
+    def _build(seqs: list[int], starts: list[int]) -> bytes:
+        buf = bytearray(len(seqs) * slot_size)
+        for idx, (seq, ts) in enumerate(zip(seqs, starts)):
+            continuity.HEADER_STRUCT.pack_into(
+                buf, idx * slot_size, continuity.HEADER_MAGIC, continuity.HEADER_TYPE, ch, n_samples, seq, ts
+            )
+        return bytes(buf)
+
+    # 2 blocks x 128 samples, timestamps 0/128, seqs 10/12: timestamp passes, sequence fails.
+    jump_buf = _build([10, 12], [0, 128])
+    with pytest.raises(ValueError, match="sequence continuity"):
+        continuity.verify_siso_rx_blocks(
+            jump_buf, expected_blocks=2, expected_samples=n_samples, expected_channel=ch
+        )
+    iq_jump, audit_jump = continuity.verify_siso_rx_blocks(
+        jump_buf,
+        expected_blocks=2,
+        expected_samples=n_samples,
+        expected_channel=ch,
+        allow_discontinuity=True,
+    )
+    assert iq_jump.shape == (256,)
+    assert audit_jump["timestamp_continuity"]["passed"] is True
+    assert audit_jump["sequence_continuity"]["passed"] is False
+    assert audit_jump["sequence_continuity"]["status"] == "discontinuity"
+    assert audit_jump["passed"] is False
+    assert audit_jump["continuity"]["passed"] is False
+    assert audit_jump["continuity"]["status"] == "sequence_discontinuity"
+    assert audit_jump["continuity"]["timestamp_passed"] is True
+    assert audit_jump["continuity"]["sequence_passed"] is False
+    assert audit_jump["seq_discontinuities"] == [{"boundary": 0, "from_seq": 10, "to_seq": 12, "step": 2}]
+
+    # Unsigned 64-bit wraparound: 0xFFFF_FFFF_FFFF_FFFF -> 0 passes; -> 1 fails as jump.
+    max_u64 = (1 << 64) - 1
+    wrap_ok = _build([max_u64, 0], [0, 128])
+    _, audit_ok = continuity.verify_siso_rx_blocks(
+        wrap_ok, expected_blocks=2, expected_samples=n_samples, expected_channel=ch
+    )
+    assert audit_ok["passed"] is True
+    assert audit_ok["timestamp_continuity"]["passed"] is True
+    assert audit_ok["sequence_continuity"]["passed"] is True
+    assert audit_ok["continuity"]["passed"] is True
+    assert audit_ok["seq_discontinuities"] == []
+
+    wrap_skip = _build([max_u64, 1], [0, 128])
+    with pytest.raises(ValueError, match="sequence continuity"):
+        continuity.verify_siso_rx_blocks(
+            wrap_skip, expected_blocks=2, expected_samples=n_samples, expected_channel=ch
+        )
+    _, audit_skip = continuity.verify_siso_rx_blocks(
+        wrap_skip,
+        expected_blocks=2,
+        expected_samples=n_samples,
+        expected_channel=ch,
+        allow_discontinuity=True,
+    )
+    assert audit_skip["sequence_continuity"]["passed"] is False
+    assert audit_skip["seq_discontinuities"] == [{"boundary": 0, "from_seq": max_u64, "to_seq": 1, "step": 2}]
+
+
+def test_analyze_and_split_64bit_seq_wraparound(tmp_path):
+    wave = _make_dual_wave(1024, seed=789)
+    max_u64 = (1 << 64) - 1
+    n_samples = 256
+    slot_size = continuity.HEADER_BYTES + 4 * n_samples
+    warm, count = 2, 3
+
+    def _patch_seqs(slab_in: np.ndarray, start_seq: int, biz_step: int) -> np.ndarray:
+        out = slab_in.copy()
+        seq = start_seq
+        for idx in range(warm + count):
+            if idx == warm + 1:
+                seq = (seq + biz_step) % (1 << 64)
+            elif idx > 0:
+                seq = (seq + 1) % (1 << 64)
+            for slot in range(2):
+                hdr = continuity.unpack_header(out[idx], slot * slot_size)
+                continuity.HEADER_STRUCT.pack_into(
+                    out[idx],
+                    slot * slot_size,
+                    hdr["magic"],
+                    hdr["type"],
+                    hdr["channel"],
+                    hdr["samples"],
+                    seq,
+                    hdr["ts"],
+                )
+        return out
+
+    slab_base, expected, host_times = bhsdr_ctypes.build_simulated_slab(
+        wave, warm=warm, count=count, channels=(0, 1), block_samples=n_samples, dt=0
+    )
+    # Business boundary warm (block 2) -> warm+1 (block 3): max_u64 -> 0 passes.
+    slab_wrap_ok = _patch_seqs(slab_base, (max_u64 - warm) % (1 << 64), 1)
+    aligned, report = continuity.analyze_and_split(
+        slab_wrap_ok,
+        out_dir=tmp_path / "wrap_ok",
+        warm=warm,
+        count=count,
+        expected_channels=(0, 1),
+        block_samples=n_samples,
+        host_times=host_times,
+    )
+    np.testing.assert_array_equal(aligned, expected)
+    assert report["aligned_valid"] is True
+    assert report["business_all_continuous"] is True
+
+    # Business boundary max_u64 -> 1 (skipping 0) is rejected as a seq jump.
+    slab_wrap_skip = _patch_seqs(slab_base, (max_u64 - warm) % (1 << 64), 2)
+    with pytest.raises(continuity.CaptureAlignmentError) as exc_info:
+        continuity.analyze_and_split(
+            slab_wrap_skip,
+            out_dir=tmp_path / "wrap_skip",
+            warm=warm,
+            count=count,
+            expected_channels=(0, 1),
+            block_samples=n_samples,
+            host_times=host_times,
+        )
+    assert any("seq jump" in msg and "seq_step=2" in msg for msg in exc_info.value.rejection_reasons)
+
+
 # ---------------------------------------------------------------------------
 # RFC-0008 §4 #4: Dual-port analyze_and_split rejections & startup separation
 # ---------------------------------------------------------------------------

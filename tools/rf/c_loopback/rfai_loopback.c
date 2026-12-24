@@ -509,6 +509,9 @@ static int parse_options(int argc, char **argv, struct config *cfg)
             cfg->rx_channel < 2 || cfg->rx_channel > 3) {
             return option_error("--confirm-ota-ism requires TX and RX channels 2 or 3");
         }
+        if (cfg->tx_channel == cfg->rx_channel) {
+            return option_error("--confirm-ota-ism requires distinct cross-antenna TX and RX ports (2/3 or 3/2)");
+        }
         uint64_t bw = cfg->tx_bandwidth_hz;
         if (bw == 0 || bw > ISM_MAX_HZ - ISM_MIN_HZ) {
             return option_error("--confirm-ota-ism requires --tx-bandwidth-hz in [1, 83500000]");

@@ -30,6 +30,7 @@ __all__ = [
     "acquire_burst",
     "acquire_mimo_burst",
     "coax_frequency",
+    "diagnose_complete_cycles",
     "locate",
     "marker",
     "parabolic_peak",
@@ -197,6 +198,114 @@ def coax_frequency(
     return best
 
 
+def _find_initial_anchor(
+    search: np.ndarray,
+    fs: int,
+    count: int,
+    n: int,
+    period: int,
+    pre_len: int,
+    *,
+    narrowband: bool,
+    amplitude: float,
+    backend: str,
+) -> tuple[int | None, int | None, int | None]:
+    """Return ``(first_hit_id, raw_anchor, mod_anchor)`` from the first cycle search window."""
+    if len(search) < pre_len:
+        return None, None, None
+    window = search[: period + pre_len - 1]
+    for i in range(count):
+        hit = locate(
+            window,
+            fs,
+            i,
+            narrowband=narrowband,
+            amplitude=amplitude,
+            backend=backend,
+        )
+        if hit is not None:
+            raw_anchor = int(hit[0] - 2 * n * i)
+            mod_anchor = raw_anchor % period
+            if mod_anchor < n // 16:
+                mod_anchor += period
+            return int(i), raw_anchor, int(mod_anchor)
+    return None, None, None
+
+
+def diagnose_complete_cycles(
+    x: np.ndarray,
+    plan: dict[str, Any],
+    *,
+    backend: str = "auto",
+) -> dict[str, Any]:
+    """Report preamble-only lock counts across every complete cycle fitting in ``x``.
+
+    Diagnostic helper: performs zero CRC checks and zero cross-cycle splicing.
+    """
+    narrowband = bool(plan.get("narrowband_training", plan.get("ota_training", False)))
+    amplitude = float(plan.get("training_amplitude", 4.0))
+    fs = int(plan["fs"])
+    count = int(plan["count"])
+    n = fs // 1000
+    period = 2 * n * count
+    x_host = _to_host_ndarray(x)
+    search = _to_host_ndarray(
+        prepare_search_signal(x_host, fs, narrowband, backend=backend)
+    )
+    pre_len = len(marker(0, fs, narrowband))
+    first_hit_id, raw_anchor, mod_anchor = _find_initial_anchor(
+        search,
+        fs,
+        count,
+        n,
+        period,
+        pre_len,
+        narrowband=narrowband,
+        amplitude=amplitude,
+        backend=backend,
+    )
+    cycles: list[dict[str, Any]] = []
+    if mod_anchor is not None:
+        cycle_index = 0
+        while mod_anchor + (cycle_index + 1) * period <= len(search):
+            cycle_origin = mod_anchor + cycle_index * period
+            locked_ids: list[int] = []
+            for i in range(count):
+                expected = cycle_origin + 2 * n * i
+                w0 = max(0, expected - n // 16)
+                w1 = min(len(search), expected + 3 * n // 16)
+                if w1 - w0 < pre_len:
+                    continue
+                hit = locate(
+                    search[w0:w1],
+                    fs,
+                    i,
+                    narrowband=narrowband,
+                    amplitude=amplitude,
+                    backend=backend,
+                )
+                if hit is not None:
+                    locked_ids.append(int(i))
+            cycles.append(
+                {
+                    "cycle_index": cycle_index,
+                    "cycle_origin": int(cycle_origin),
+                    "locked_count": len(locked_ids),
+                    "total_count": count,
+                    "locked_ids": locked_ids,
+                }
+            )
+            cycle_index += 1
+    return {
+        "first_hit_id": first_hit_id,
+        "raw_anchor": raw_anchor,
+        "mod_anchor": mod_anchor,
+        "period_samples": int(period),
+        "total_samples": int(len(search)),
+        "cycles": cycles,
+    }
+
+
 def acquire_burst(
     x: np.ndarray,
     plan: dict[str, Any],
@@ -219,22 +328,18 @@ def acquire_burst(
     pre_len = len(marker(0, fs, narrowband))
     max_slip = min(16 * n, period - n)
 
-    anchor: int | None = None
-    if len(search) >= pre_len:
-        for i in range(count):
-            hit = locate(
-                search[: period + pre_len - 1],
-                fs,
-                i,
-                narrowband=narrowband,
-                amplitude=amplitude,
-                backend=backend,
-            )
-            if hit is not None:
-                anchor = (hit[0] - 2 * n * i) % period
-                if anchor < n // 16:
-                    anchor += period
-                break
+    first_hit_id, raw_anchor, mod_anchor = _find_initial_anchor(
+        search,
+        fs,
+        count,
+        n,
+        period,
+        pre_len,
+        narrowband=narrowband,
+        amplitude=amplitude,
+        backend=backend,
+    )
+    anchor = mod_anchor
 
     acqs: list[dict[str, Any]] = []
     track_anchor = anchor
@@ -253,6 +358,9 @@ def acquire_burst(
             "timing_slip_samples": None,
             "gain": None,
             "gain_abs": None,
+            "first_hit_id": first_hit_id,
+            "raw_anchor": raw_anchor,
+            "mod_anchor": mod_anchor,
             "_short_omega": None,
             "_raw_cycle_omega": None,
         }
