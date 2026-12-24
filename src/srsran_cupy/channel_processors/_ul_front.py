@@ -19,14 +19,38 @@ from ._ul_front_fast import estimate_ports, soft_demodulate_fast
 _QM = {'QPSK': 2, '16QAM': 4, '64QAM': 6, '256QAM': 8}
 
 if GPU:
+    from .modem import _finite_complex
+
+    # 数据和对应信道共用同一组绝对坐标。raw 数组按逻辑下标访问，保留视图步长。
+    _gather_data = cp.ElementwiseKernel(
+        'raw complex64 grid, raw complex64 h, raw int32 symbols, raw int32 carriers, '
+        'int32 width, int32 count',
+        'complex64 data, complex64 channel',
+        '''
+        int re = i % count;
+        int pos = (i / count * 14 + symbols[re]) * width + carriers[re];
+        data = grid[pos];
+        channel = h[pos];
+        ''', 'group9_gather_data')
     # SINR 与各端口噪声都是诊断标量，按原精度计算后一起读回。
     _radio_stats = cp.ElementwiseKernel(
         'raw T sinr, raw float32 noise', 'float64 out',
         'out = i == 0 ? (double)sinr[0] : (double)noise[i - 1];',
         'group9_radio_stats')
-    _pilot_energy = cp.ReductionKernel(
-        'complex64 x', 'int32 present', 'abs(x) > 0.0f',
-        'a | b', 'present = a', '0', 'group9_pilot_energy')
+    _input_flags = cp.ReductionKernel(
+        'complex64 x, int32 finite', 'int32 flags',
+        '(abs(x) > 0.0f ? 1 : 0) | (finite ? 0 : 2)',
+        'a | b', 'flags = a', '0', 'group9_input_flags')
+
+
+def gather_data(grid, h, symbols, carriers):
+    """按相同的 RE 顺序取出各端口的信号和估计值，供上下行单层均衡使用。"""
+    if not GPU:
+        return grid[:, symbols, carriers], h[:, symbols, carriers]
+    shape = (grid.shape[0], symbols.size)
+    data, channel = _gather_data(grid, h, symbols, carriers, grid.shape[-1], symbols.size,
+                                 size=grid.shape[0] * symbols.size)
+    return data.reshape(shape), channel.reshape(shape)
 
 
 def _plan(cfg):
@@ -105,8 +129,6 @@ def _validate(grid, cfg):
     if not cfg['dmrs_symbols'] or sorted(set(cfg['dmrs_symbols'])) != cfg['dmrs_symbols'] or any(
             not cfg['start_symbol'] <= s < cfg['start_symbol'] + cfg['nof_symbols'] for s in cfg['dmrs_symbols']):
         raise ValueError('invalid DMRS symbols')
-    if not _all_finite(grid):
-        raise ValueError('grid contains nonfinite samples')
 
 
 def receive(grid, cfg, *, allow_empty=False, audit=True):
@@ -116,16 +138,29 @@ def receive(grid, cfg, *, allow_empty=False, audit=True):
     单比特 UCI 的特殊占位修正留给后续解复用器。
     """
     _validate(grid, cfg)
+    # 有限性检查覆盖整个原始网格，导频能量按 BF16 舍入后的选定端口判断。
+    # GPU 上两项状态一起回读，避免在提取导频前等待一次。
+    if GPU:
+        finite_grid = _finite_complex(grid)
+    elif not _all_finite(grid):
+        raise ValueError('grid contains nonfinite samples')
     dl, dk, pl, pk = _plan(cfg)
     if not dl.size:
         raise ValueError('allocation contains no data')
-    pilots = _pilots(cfg)
     ports = cfg['rx_ports']
     rounded = bf16_compatible(grid)
     # 常规整组端口直接复用网格。子集或乱序端口只重排一次。
     selected = rounded if tuple(ports) == tuple(range(rounded.shape[0])) else rounded[cp.asarray(ports)]
     received = selected[:, pl, pk]
-    if not bool(_pilot_energy(received) if GPU else cp.any(cp.abs(received) > 0)):
+    if GPU:
+        flags = int(_input_flags(received, finite_grid))
+        if flags & 2:
+            raise ValueError('grid contains nonfinite samples')
+        present = flags & 1
+    else:
+        present = bool(cp.any(cp.abs(received) > 0))
+    pilots = _pilots(cfg)
+    if not present:
         if allow_empty and not bool(cp.any(grid)):
             # 无参考能量时不能估计信道。每个数据位保留位置、不给置信度，
             # 后续照常执行 UCI 解复用、短块检测与 UL-SCH 译码。
@@ -145,8 +180,7 @@ def receive(grid, cfg, *, allow_empty=False, audit=True):
     protocol = SimpleNamespace(**cfg)
     h, noise, est = estimate_ports(selected, protocol, pilots, received, 1e-6, audit=audit)
     stages.update(est)
-    channel = h[:, dl, dk]
-    data = selected[:, dl, dk]
+    data, channel = gather_data(selected, h, dl, dk)
     equalized, variance = public_equalize(data, channel, noise)
     before_idft = equalized.copy()
     if cfg['transform_precoding']:

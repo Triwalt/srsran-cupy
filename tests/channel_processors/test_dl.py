@@ -89,7 +89,10 @@ class TestTransmit(unittest.TestCase):
                                                   to_host(s['port_symbols']))
                     symbols = to_host(s['layer_symbols']).T.reshape(-1)
                     np.testing.assert_array_equal(symbols, to_host(s['qam']))
-                    support = to_host(s['dmrs_mask']) | to_host(s['data_mask'])[None]
+                    mask = np.zeros(result.grid.shape[1:], dtype=bool)
+                    mask[to_host(s['data_l']), to_host(s['data_k'])] = True
+                    np.testing.assert_array_equal(mask, to_host(s['data_mask']))
+                    support = to_host(s['dmrs_mask']) | mask[None]
                     self.assertFalse(np.any(to_host(result.grid)[~support]))
                     self.assertTrue(all(isinstance(v, xp.ndarray) for v in s.values()))
                     if GPU:

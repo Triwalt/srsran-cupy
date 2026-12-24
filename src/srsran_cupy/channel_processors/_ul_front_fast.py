@@ -60,6 +60,18 @@ if GPU:
         // 与 CuPy 的类型提升一致，保留复乘时零值的符号。
         value = complex<float>(amplitude, 0) * exp(complex<float>(0, 1) * complex<float>(phase, 0));
         ''', 'group9_edge_predict')
+    # 直接写入 FFT 输入，把两端的虚拟导频拼接和尾部补零合为一次。
+    _pad_edges = cp.ElementwiseKernel(
+        'raw complex64 ls, raw complex64 edges, int32 width, int32 n, int32 ports, int32 pitch',
+        'complex64 sample',
+        '''
+        int row = i / pitch;
+        int col = i % pitch;
+        if (col < n) sample = edges[row * n + col];
+        else if (col < n + width) sample = ls[row * width + col - n];
+        else if (col < 2 * n + width) sample = edges[(ports + row) * n + col - width - n];
+        else sample = complex<float>(0, 0);
+        ''', 'group9_pad_edges')
     try:
         from cupy._math.misc import _choose_conv_method
     except ImportError:
@@ -195,9 +207,13 @@ def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None,
     ls = cp.mean(products * rotation, axis=1).astype(cp.complex64, copy=False)
     nvirtual = 6 if cfg.rb_count == 1 else min(12, half)
     edges = _virtual_edges(ls, nvirtual, geometry)
-    enlarged = cp.concatenate((edges[0], ls, edges[1]), axis=1)
-    if _choose_conv_method is not None and _choose_conv_method(enlarged[0], coefs, 'same') == 'fft':
-        fft_size = next_fast_len(enlarged.shape[-1] + coefs.size - 1)
+    span = width + 2 * nvirtual
+    # 选择卷积方法只需形状和类型。未提供选择器时沿用逐端口 convolve。
+    if (_choose_conv_method is not None and
+            _choose_conv_method(cp.broadcast_to(ls[0, :1], (span,)), coefs, 'same') == 'fft'):
+        fft_size = next_fast_len(span + coefs.size - 1)
+        enlarged = _pad_edges(ls, edges, width, nvirtual, len(ports), fft_size,
+                              size=len(ports) * fft_size).reshape(len(ports), fft_size)
         if plan is None:
             spectrum = cp.fft.fft(enlarged, fft_size, axis=-1)
             filter_spectrum = spectra.get(fft_size) if spectra is not None else None
@@ -212,6 +228,7 @@ def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None,
                 convolution = cp.fft.ifft(spectrum * spectra[fft_size], fft_size, axis=-1)
         filtered = convolution[:, half + nvirtual:half + nvirtual + width].astype(cp.complex64)
     else:
+        enlarged = cp.concatenate((edges[0], ls, edges[1]), axis=1)
         filtered = cp.stack([cp.convolve(edge, coefs, 'same')[nvirtual:nvirtual + width]
                              for edge in enlarged]).astype(cp.complex64, copy=False)
     if GPU:

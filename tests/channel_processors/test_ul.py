@@ -23,6 +23,22 @@ def fixture(direction, index):
 
 
 class TestUlPrimitives(unittest.TestCase):
+    def test_uci_bit_checks(self):
+        from srsran_cupy.channel_processors.ul import _validate_uci
+
+        keys = ('harq', 'csi1', 'csi2')
+        for sizes in ((0, 0, 0), (0, 5, 1), (1, 0, 0), (10, 5, 1)):
+            cfg = dict(zip(('uci_' + k + '_bits' for k in keys), sizes))
+            parts = [xp.ones(2 * n, xp.uint8)[::2] for n in sizes]
+            _validate_uci(cfg, *parts)
+            for key, bits in zip(keys, parts):
+                if bits.size:
+                    bits[-1] = 2
+                    with self.assertRaisesRegex(ValueError, 'Bad UCI bits ' + key):
+                        _validate_uci(cfg, *parts)
+                    bits[-1] = 0
+            _validate_uci(cfg, *parts)
+
     def test_audit_rotation_and_residual_rounding(self):
         """用分步运算核对相位旋转和残差，包含单符号与不等间隔导频。"""
         from types import SimpleNamespace
@@ -266,6 +282,10 @@ class TestUlPrimitives(unittest.TestCase):
 
     def test_grid_checks_before_and_after_bf16(self):
         cfg, raw, _ = fixture('pusch', 0)
+        active = xp.array(raw, copy=True)
+        active[0, 0, 0] = complex(np.nan, 0)
+        with self.assertRaisesRegex(ValueError, 'nonfinite'):
+            pusch_rx(active, cfg)
         grid = xp.zeros_like(xp.asarray(raw))
         grid[-1, -1, -1] = complex(0, np.inf)
         with self.assertRaisesRegex(ValueError, 'nonfinite'):
@@ -457,6 +477,13 @@ class TestUlOfficial(unittest.TestCase):
                 self.assertEqual(result.diagnostics['coding']['tb_crc_ok'], result.tb_crc_ok)
                 self.assertEqual(result.diagnostics['front']['payload_backend'], 'CuPy CUDA' if GPU else 'NumPy CPU')
                 front = result.diagnostics['front']
+                stages = result.stages
+                l, k = stages['front_rx_data_l'], stages['front_rx_data_k']
+                for row, port in enumerate(cfg['rx_ports']):
+                    h = stages[f'front_rx_port{port}_channel_estimate'][0]
+                    for actual, source in (('front_rx_data_re', stages['front_rx_grid_bf16'][port]),
+                                           ('front_rx_channel_data', h)):
+                        np.testing.assert_array_equal(to_host(stages[actual][row]), to_host(source[l, k]))
                 variance = result.stages['front_rx_equalized_noise_variance']
                 usable = variance[xp.isfinite(variance)]
                 self.assertEqual(front['sinr_valid_re_count'], usable.size)
@@ -511,6 +538,10 @@ class TestUlOfficial(unittest.TestCase):
 
     def test_dl1_dmrs_equalization(self):
         cfg, expected, grid = fixture('pdsch', 1)
+        invalid = xp.array(grid, copy=True)
+        invalid[0, 0, 0] = complex(0, np.inf)
+        with self.assertRaisesRegex(ValueError, 'nonfinite'):
+            pdsch_rx_offline(invalid, cfg)
         for gain in (1.0, 0.37 + 0.81j):
             with self.subTest(gain=gain):
                 result = pdsch_rx_offline(xp.ascontiguousarray(xp.asarray(grid) * xp.complex64(gain)), cfg)
