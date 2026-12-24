@@ -32,11 +32,28 @@ if GPU:
         data = grid[pos];
         channel = h[pos];
         ''', 'group9_gather_data')
+    _gather_pilots = cp.ElementwiseKernel(
+        'raw complex64 grid, raw int32 symbols, raw int32 carriers, int32 width, int32 count',
+        'complex64 sample',
+        'int re = i % count; '
+        'sample = grid[(i / count * 14 + symbols[re]) * width + carriers[re]];',
+        'group9_gather_pilots')
     # SINR 与各端口噪声都是诊断标量，按原精度计算后一起读回。
     _radio_stats = cp.ElementwiseKernel(
         'raw T sinr, raw float32 noise', 'float64 out',
         'out = i == 0 ? (double)sinr[0] : (double)noise[i - 1];',
         'group9_radio_stats')
+    # 按行去掉一个已知的 DC 擦除点，保持布尔索引的顺序。若该位置实际有效，
+    # 让临时均值失效，随后按真实的有限值掩码重算。原始方差始终保留。
+    _skip_dc = cp.ElementwiseKernel(
+        'raw float32 variance, int32 width, int32 dc', 'float32 observed',
+        '''
+        int row = i / (width - 1);
+        int col = i % (width - 1);
+        int start = row * width;
+        observed = (col == 0 && isfinite(variance[start + dc]))
+            ? __int_as_float(0x7fc00000) : variance[start + col + (col >= dc)];
+        ''', 'group9_skip_dc')
     _input_flags = cp.ReductionKernel(
         'complex64 x, int32 finite', 'int32 flags',
         '(abs(x) > 0.0f ? 1 : 0) | (finite ? 0 : 2)',
@@ -131,6 +148,32 @@ def _validate(grid, cfg):
         raise ValueError('invalid DMRS symbols')
 
 
+def _radio_summary(variance, noise, cfg):
+    """统计有效 RE，常规 GPU 输入只在回读最终诊断时同步。"""
+    if GPU:
+        width = 12 * cfg['rb_count']
+        dc = cfg['dc_position']
+        first = 12 * (cfg['bwp_start_rb'] + cfg['rb_start'])
+        if (dc is not None and first <= dc < first + width and
+                cfg['cdm_groups_without_data'] == 2 and not cfg.get('reserved') and
+                variance.size % width == 0):
+            observed = _skip_dc(variance, width, dc - first,
+                                size=variance.size - variance.size // width)
+        else:
+            # 与布尔索引的紧凑结果保持相同的归约顺序。常规均衡输出已连续。
+            observed = cp.ascontiguousarray(variance)
+        # 额外擦除会使均值非有限。保留原来的 CuPy 归约和 log10 舍入。
+        sinr = -10 * cp.log10(cp.mean(observed))
+        sinr, *port_noise = to_host(_radio_stats(sinr, noise, size=noise.size + 1)).tolist()
+        if math.isfinite(sinr):
+            return sinr, observed.size, port_noise
+    observed = variance[cp.isfinite(variance)]
+    if not observed.size:
+        raise ValueError('PUSCH channel estimate has no usable data RE')
+    sinr = -10 * cp.log10(cp.mean(observed))
+    return float(sinr), observed.size, port_noise if GPU else noise.tolist()
+
+
 def receive(grid, cfg, *, allow_empty=False, audit=True):
     """返回 (解扰后的 int8 LLR, uint8 Gold, 所选后端阶段数组, JSON 诊断信息)。
 
@@ -151,13 +194,16 @@ def receive(grid, cfg, *, allow_empty=False, audit=True):
     rounded = bf16_compatible(grid)
     # 常规整组端口直接复用网格。子集或乱序端口只重排一次。
     selected = rounded if tuple(ports) == tuple(range(rounded.shape[0])) else rounded[cp.asarray(ports)]
-    received = selected[:, pl, pk]
     if GPU:
+        # 沿端口广播坐标，直接写为 [端口, 导频]，避免高级索引的临时数组。
+        received = _gather_pilots(selected, pl, pk, selected.shape[-1], pl.size,
+                                   size=len(ports) * pl.size).reshape(len(ports), pl.size)
         flags = int(_input_flags(received, finite_grid))
         if flags & 2:
             raise ValueError('grid contains nonfinite samples')
         present = flags & 1
     else:
+        received = selected[:, pl, pk]
         present = bool(cp.any(cp.abs(received) > 0))
     pilots = _pilots(cfg)
     if not present:
@@ -189,24 +235,7 @@ def receive(grid, cfg, *, allow_empty=False, audit=True):
     llr_float, quantized = demodulator(equalized, variance, cfg['modulation'])
     gold = gold_bits((cfg['rnti'] << 15) + cfg['n_id'], int(quantized.size))
     descrambled = descramble_llr(quantized, gold)
-    finite = cp.isfinite(variance)
-    # DC 擦除时布尔索引已求出紧凑长度，避免再同步读取一次 count_nonzero。
-    dc = cfg['dc_position']
-    first_k = 12 * (cfg['bwp_start_rb'] + cfg['rb_start'])
-    if dc is not None and first_k <= dc < first_k + 12 * cfg['rb_count']:
-        observed = variance[finite]
-        count = observed.size
-    else:
-        count = int(cp.count_nonzero(finite))
-        observed = variance if count == variance.size else variance[finite]
-    if not count:
-        raise ValueError('PUSCH channel estimate has no usable data RE')
-    sinr = -10 * cp.log10(cp.mean(observed))
-    if GPU:
-        sinr, *port_noise = to_host(_radio_stats(
-            sinr, noise, size=noise.size + 1)).tolist()
-    else:
-        sinr, port_noise = float(sinr), noise.tolist()
+    sinr, count, port_noise = _radio_summary(variance, noise, cfg)
     stages.update(rx_channel_data=channel, rx_noise_variance=noise, rx_data_re=data,
                   rx_equalized_frequency=before_idft, rx_equalized_symbols=equalized,
                   rx_equalized_noise_variance=variance, rx_llr_float=llr_float,

@@ -23,6 +23,40 @@ def fixture(direction, index):
 
 
 class TestUlPrimitives(unittest.TestCase):
+    def test_radio_summary_matches_actual_erasures(self):
+        """DC 只是预期位置，最终统计须服从逐 RE 方差，包括额外或缺失的擦除。"""
+        from srsran_cupy.channel_processors._ul_front import _radio_summary
+
+        noise = xp.asarray([0.125, 0.375], dtype=xp.float32)
+        cfg = dict(rb_count=2, bwp_start_rb=3, rb_start=4, cdm_groups_without_data=2)
+        first = 12 * (cfg['bwp_start_rb'] + cfg['rb_start'])
+        rng = np.random.default_rng(3410)
+        for offset in (None, -1, 0, 7, 23, 24):
+            cfg['dc_position'] = None if offset is None else first + offset
+            values = rng.uniform(0.01, 1, size=24 * 13).astype(np.float32)
+            for mode in ('all_valid', 'dc', 'unexpected', 'partial_dc', 'all_erased'):
+                with self.subTest(offset=offset, mode=mode):
+                    v = values.copy()
+                    if offset in range(24) and mode != 'all_valid':
+                        v[offset::24] = np.inf
+                        if mode == 'partial_dc':
+                            v[24 + offset] = 0.25
+                    if mode == 'unexpected':
+                        v[5:8] = [np.nan, -np.inf, np.inf]
+                    if mode == 'all_erased':
+                        v.fill(np.inf)
+                    before = v.tobytes()
+                    var = xp.asarray(np.repeat(v, 2))[::2]
+                    valid = var[xp.isfinite(var)]
+                    if valid.size:
+                        expected = float(-10 * xp.log10(xp.mean(valid)))
+                        self.assertEqual(_radio_summary(var, noise, cfg),
+                                         (expected, valid.size, [0.125, 0.375]))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'no usable data RE'):
+                            _radio_summary(var, noise, cfg)
+                    self.assertEqual(to_host(var).tobytes(), before)
+
     def test_uci_bit_checks(self):
         from srsran_cupy.channel_processors.ul import _validate_uci
 

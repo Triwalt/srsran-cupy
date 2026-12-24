@@ -15,6 +15,15 @@ if GPU:
         'complex64 p', 'float32 energy, complex64 conjugate',
         'energy = __fmul_rn(p.real(), p.real()) + __fmul_rn(p.imag(), p.imag());'
         'conjugate = conj(p);', 'group9_pilot_terms')
+    # 单导频符号没有跨符号求和。复除与单位旋转沿用 CuPy 的 complex64
+    # 运算，最后加正零以保留 mean 从零开始累加时的带符号零约定。
+    _single_symbol_ls = cp.ElementwiseKernel(
+        'complex64 y, complex64 conjugate, float32 energy', 'complex64 ls',
+        '''
+        complex<float> h = (y * conjugate) / complex<float>(energy, 0);
+        h *= complex<float>(1.f, -0.f);
+        ls = complex<float>(__fadd_rn(h.real(), 0.f), __fadd_rn(h.imag(), 0.f));
+        ''', 'group9_single_symbol_ls')
     _audit_rotation = cp.ElementwiseKernel(
         'complex64 correlation, float32 epoch, raw float32 epochs, float32 tau',
         'complex64 rotation',
@@ -174,16 +183,14 @@ def _gpu_geometry(cfg):
     return _last_geometry.value
 
 
-def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None, spectra=None):
-    """重算公开估计器未返回的中间量，按端口批量保留。"""
-    ports = cfg.rx_ports
-    count, width = len(cfg.dmrs_symbols), cfg.rb_count * 6
-    dmrs_epochs, half, coefs = constants
-    # 按端口连续存放，保持 NumPy 在导频轴上的归约顺序。
-    received = cp.ascontiguousarray(received).reshape(len(ports), count, width)
-    reference = pilots.reshape(count, width)
+def _audit_ls(received, reference, dmrs_epochs):
+    """按导频符号计算 LS，返回功率、平均信道和残差所需的反向旋转。"""
+    count = received.shape[1]
     if GPU:
         pilot_energy, conjugate = _pilot_terms(reference)
+        if count == 1:
+            ls = _single_symbol_ls(received[:, 0], conjugate, pilot_energy)
+            return pilot_energy, ls, cp.complex64(1)
         products = received * conjugate / pilot_energy
     else:
         pilot_energy = reference.real * reference.real + reference.imag * reference.imag
@@ -205,6 +212,18 @@ def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None,
         rotation = rotations[:, :, None]
         inverse = cp.conj(rotation)
     ls = cp.mean(products * rotation, axis=1).astype(cp.complex64, copy=False)
+    return pilot_energy, ls, inverse
+
+
+def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None, spectra=None):
+    """重算公开估计器未返回的中间量，按端口批量保留。"""
+    ports = cfg.rx_ports
+    count, width = len(cfg.dmrs_symbols), cfg.rb_count * 6
+    dmrs_epochs, half, coefs = constants
+    # 按端口连续存放，保持 NumPy 在导频轴上的归约顺序。
+    received = cp.ascontiguousarray(received).reshape(len(ports), count, width)
+    reference = pilots.reshape(count, width)
+    pilot_energy, ls, inverse = _audit_ls(received, reference, dmrs_epochs)
     nvirtual = 6 if cfg.rb_count == 1 else min(12, half)
     edges = _virtual_edges(ls, nvirtual, geometry)
     span = width + 2 * nvirtual
