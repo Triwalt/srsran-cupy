@@ -545,7 +545,9 @@ extern "C" __global__ void noise_est_kernel(
         float mean_h2_sum = s_h2[0] / (float)width;
         float mean_pe = s_pe[0] / (float)(nof_layers * count * width);
         float rsrp = mean_h2_sum * mean_pe;
-        noise_vars[rx] = fmaxf(fmaxf(raw_noise, rsrp * 1.0e-10f), noise_floor);
+        noise_vars[rx] = (isnan(raw_noise) || isnan(rsrp))
+            ? (raw_noise + rsrp)
+            : fmaxf(fmaxf(raw_noise, rsrp * 1.0e-10f), noise_floor);
     }
 }
 '''
@@ -655,12 +657,15 @@ def ls_and_cfo_gpu(grid, pilots, pl, pk, epochs):
 
     grid_c = xp.ascontiguousarray(grid, dtype=xp.complex64)
     pilots_c = xp.ascontiguousarray(pilots, dtype=xp.complex64)
+    pl_c = xp.ascontiguousarray(pl, dtype=xp.int32)
+    pk_c = xp.ascontiguousarray(pk, dtype=xp.int32)
+    ep_c = xp.ascontiguousarray(epochs, dtype=xp.float32)
     ls = xp.empty((nof_rx, nof_layers, width), dtype=xp.complex64)
     cfo = xp.empty((nof_rx, nof_layers), dtype=xp.float32)
 
     _get_kernel("ls_cfo_kernel")(
         (rows,), (128,),
-        (grid_c, pilots_c, pl, pk, epochs, ls, cfo, nof_layers, n_sym, n_sc, count, width),
+        (grid_c, pilots_c, pl_c, pk_c, ep_c, ls, cfo, nof_layers, n_sym, n_sc, count, width),
     )
     return ls, cfo
 
@@ -674,11 +679,14 @@ def noise_estimate_gpu(grid, filtered, pilots, cfo, pl, pk, epochs, noise_floor:
     filt_c = xp.ascontiguousarray(filtered, dtype=xp.complex64)
     pilots_c = xp.ascontiguousarray(pilots, dtype=xp.complex64)
     cfo_c = xp.ascontiguousarray(cfo, dtype=xp.float32)
+    pl_c = xp.ascontiguousarray(pl, dtype=xp.int32)
+    pk_c = xp.ascontiguousarray(pk, dtype=xp.int32)
+    ep_c = xp.ascontiguousarray(epochs, dtype=xp.float32)
     noise_vars = xp.empty((nof_rx,), dtype=xp.float32)
 
     _get_kernel("noise_est_kernel")(
         (nof_rx,), (128,),
-        (grid_c, filt_c, pilots_c, cfo_c, pl, pk, epochs, noise_vars,
+        (grid_c, filt_c, pilots_c, cfo_c, pl_c, pk_c, ep_c, noise_vars,
          nof_layers, n_sym, n_sc, count, width, xp.float32(noise_floor)),
     )
     return noise_vars

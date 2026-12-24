@@ -211,6 +211,8 @@ def estimate_channel(
         pk = _pilot_subcarriers(k0, width)
     else:
         pk = xp.asarray(dmrs_subcarriers, dtype=xp.int32)
+        if pk.ndim != 1 or pk.shape[0] != width:
+            raise ValueError(f"dmrs_subcarriers 必须为长度为 {width} 的 1D 数组，当前形状为 {pk.shape}")
     pl = _dmrs_symbol_indices(cfg.dmrs_symbols)
     epochs = _symbol_epochs(cfg.numerology, n_sym)
 
