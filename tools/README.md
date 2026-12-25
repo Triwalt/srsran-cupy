@@ -166,3 +166,7 @@ python -I -B tools/stage_timing.py artifacts/stages-gpu --backend cupy --warmup 
 - `stages.csv` 每条路径每槽先合计重复调用，再按槽统计中位数、P95、P99、最大值与自身耗时中位数，单位 ms。上下行分开。发送端包含分段、CRC、LDPC、速率匹配、Gold、加扰、调制、层映射、预编码、数据与 DMRS 映射。接收端包含导频、LS、CFO、平滑、噪声、插值、均衡、软解调、解扰、速率恢复、译码与 CRC。上行另列 DC 处理（`estimate_ports/dc_mask`）、端口审计（`estimate_ports/port_audit/_audit_arrays`，按 [#59](https://github.com/Triwalt/srsran-cupy/pull/59) 拆分后的函数边界）和 UCI 解复用。本诊断走常规入口，不开启 `audit_replay`。
 - 适配 [#59](https://github.com/Triwalt/srsran-cupy/pull/59) 后，CuPy 路径会按线程、设备和流复用 2 号对象并在融合核内计算 QPSK 物理 LLR；因每槽先执行无探针 `baseline`，后续 `traced` 中 2 号构造器和 `demap` 仅作为 `optional_calls`（触发时仍记入耗时），核心方法调用与必经阶段继续严格校验。NumPy 端每槽新建对象并调用 `demap`，仍按必经项核对。
 - 当前线程使用 CPython 调用和行事件，内联边界按赋值目标从源码解析，重构后需核对。与调试器或覆盖追踪分开运行。GPU 在各边界同步，探针会改变执行耗时。父子项重叠，不能相加推算整链、直接除以无探针耗时计算占比或用短测判断实时达标。独立模块基准、正式整链计时与本诊断分别运行。
+
+## 离线射频回环工具 (`tools/rf/`)
+
+`python -m tools.rf` 提供零 SciPy 依赖、延迟加载 GPU 的离线 SISO 与 2×2 MIMO 同轴/空口采集、同步、重放、批次汇总与被动频谱扫描入口，并包含 C11 单通道采集器 `tools/rf/c_loopback/`。构建、命令示例与安全门控见 [tools/rf/README.md](rf/README.md)。
