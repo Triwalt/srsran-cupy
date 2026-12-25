@@ -521,6 +521,26 @@ def test_passive_scan_validates_clip_hz_before_hw_or_mkdir(tmp_path, monkeypatch
         assert not out_dir.exists()
 
 
+def _raise_sigterm() -> None:
+    if sys.platform == "win32":
+        signal.raise_signal(signal.SIGTERM)
+    else:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+def test_raise_sigterm_uses_raise_signal_on_win32(monkeypatch):
+    seen: list[tuple[str, object]] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(signal, "raise_signal", lambda sig: seen.append(("raise_signal", sig)))
+    monkeypatch.setattr(
+        os,
+        "kill",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("os.kill must not be called on win32")),
+    )
+    _raise_sigterm()
+    assert seen == [("raise_signal", signal.SIGTERM)]
+
+
 def test_capture_and_passive_scan_sigterm_during_open_closes_handle(tmp_path, monkeypatch):
     monkeypatch.setattr(bhsdr_ctypes, "check_xdma_free", lambda: None)
     monkeypatch.setattr(bhsdr_ctypes, "_resolve_library_path", lambda _p: tmp_path / "fake.so")
@@ -531,7 +551,7 @@ def test_capture_and_passive_scan_sigterm_during_open_closes_handle(tmp_path, mo
         calls: list[str] = []
 
         def _fake_open(_lib_path):
-            os.kill(os.getpid(), signal.SIGTERM)
+            _raise_sigterm()
 
             def _call(name, *_args):
                 calls.append(name)

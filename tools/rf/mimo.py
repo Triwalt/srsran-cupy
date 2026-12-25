@@ -2216,7 +2216,9 @@ def validate_ota_matrix_plan(
     for idx, job in enumerate(jobs):
         seed = job.get("seed")
         _require(_is_strict_int(seed), f"job[{idx}] seed must be an integer, got {seed!r}")
-        config_name = str(job.get("config_name", "")).strip()
+        raw_cfg = job.get("config_name", "")
+        _require(isinstance(raw_cfg, str), f"job[{idx}] config_name must be a string, got {raw_cfg!r}")
+        config_name = raw_cfg.strip()
         _require(bool(config_name), f"job[{idx}] config_name must be non-empty")
         job_dir = _matrix_job_dir(formal_dir, config_name, seed)
         if job_dir in seen_dirs:
@@ -2473,7 +2475,12 @@ def evaluate_ota_matrix(
     for i, job in enumerate(jobs):
         d = str(job["d"])
         seed = int(job["seed"])
-        config_name = str(job.get("config_name", "pdsch" if d == "pdsch" else "pusch_tpmi0"))
+        raw_cfg = job.get("config_name", "pdsch" if d == "pdsch" else "pusch_tpmi0")
+        _require(
+            isinstance(raw_cfg, str) and bool(raw_cfg.strip()),
+            f"job[{i}] config_name must be a non-empty string, got {raw_cfg!r}",
+        )
+        config_name = raw_cfg.strip()
         job_dir = _matrix_job_dir(formal_dir, config_name, seed)
         if job_dir.exists():
             resolved_dirs.append(job_dir)
@@ -2616,14 +2623,143 @@ def evaluate_ota_matrix(
             _require(abs(int(cap["lo_rb"]) - int(job["lo"])) < 1000, f"LO readback mismatch in {job_dir}")
             _require(cap.get("tx_timeout_before") == cap.get("tx_timeout_after"), f"TX timeout changed in {job_dir}")
 
-        delta = int(dev["delta"])
+        _require(
+            "aligned" in dev and _is_strict_int(dev["aligned"]) and dev["aligned"] >= 0,
+            f"device aligned length must be a non-negative integer in {job_dir}",
+        )
+        aligned_len = dev["aligned"]
+        _require(_is_strict_int(dev.get("delta")), f"device delta must be an integer in {job_dir}")
+        delta = dev["delta"]
+        if all(k in dev for k in ("n", "warm", "count")):
+            _require(
+                _is_strict_int(dev["n"])
+                and dev["n"] >= 1
+                and _is_strict_int(dev["warm"])
+                and dev["warm"] >= 0
+                and _is_strict_int(dev["count"])
+                and dev["count"] >= 1,
+                f"invalid device block metadata in {job_dir}",
+            )
+            _require(
+                abs(delta) < dev["n"],
+                f"device delta magnitude >= block length in {job_dir}: delta={delta}, n={dev['n']}",
+            )
+            expected_aligned = dev["count"] * dev["n"] - abs(delta)
+            _require(
+                aligned_len == expected_aligned,
+                f"device aligned length mismatch in {job_dir}: {aligned_len} != {expected_aligned}",
+            )
+            if "warm" in plan:
+                _require(
+                    _is_strict_int(plan["warm"]) and dev["warm"] == plan["warm"],
+                    f"device warm mismatch vs plan.json in {job_dir}: {dev['warm']} != {plan['warm']!r}",
+                )
+            if "blocks" in plan:
+                _require(
+                    _is_strict_int(plan["blocks"]) and dev["count"] == plan["blocks"],
+                    f"device count mismatch vs plan.json in {job_dir}: {dev['count']} != {plan['blocks']!r}",
+                )
         deltas[delta] = deltas.get(delta, 0) + 1
         sync = json.loads((job_dir / "sync.json").read_text(encoding="utf-8"))
+        _require(isinstance(sync, dict), f"sync.json must be a JSON object in {job_dir}")
         rows = _load_run_rows(job_dir)
-        _require([int(r["id"]) for r in rows] == list(range(BURST_TBS)), f"row IDs mismatch in {job_dir}")
+        _require(
+            all(_is_strict_int(r.get("id")) for r in rows) and [r["id"] for r in rows] == list(range(BURST_TBS)),
+            f"row IDs mismatch in {job_dir}",
+        )
 
-        step = int(plan["step"])
-        slot_len_rf = (int(plan["fs"]) // 1000) * step
+        _require(_is_strict_int(plan.get("step")) and plan["step"] >= 1, f"invalid step in {job_dir}")
+        _require(
+            _is_strict_int(plan.get("fs")) and plan["fs"] >= 1000 and plan["fs"] % 1000 == 0,
+            f"invalid fs in {job_dir}",
+        )
+        step = plan["step"]
+        slot_len_rf = (plan["fs"] // 1000) * step
+        guard_rf = GUARD_BB * step
+        plan_rm = plan.get("resample_metadata")
+        if plan_rm is not None:
+            _require(isinstance(plan_rm, dict), f"plan.json resample_metadata must be a dict in {job_dir}")
+            _require(
+                _is_strict_int(plan_rm.get("down")) and plan_rm["down"] == step,
+                f"plan.json resample_metadata down mismatch in {job_dir}",
+            )
+            _require(
+                _is_strict_int(plan_rm.get("guard_bb")) and plan_rm["guard_bb"] >= 0,
+                f"plan.json resample_metadata guard_bb invalid in {job_dir}",
+            )
+            _require(
+                _is_strict_int(plan_rm.get("guard_rf")) and plan_rm["guard_rf"] == plan_rm["guard_bb"] * step,
+                f"plan.json resample_metadata guard_rf invalid in {job_dir}",
+            )
+            guard_rf = plan_rm["guard_rf"]
+        sync_rm = sync.get("resample_metadata")
+        if sync_rm is not None:
+            _require(isinstance(sync_rm, dict), f"sync.json resample_metadata must be a dict in {job_dir}")
+            _require(
+                _is_strict_int(sync_rm.get("down")) and sync_rm["down"] == step,
+                f"sync.json resample_metadata down mismatch in {job_dir}",
+            )
+            _require(
+                _is_strict_int(sync_rm.get("guard_bb")) and sync_rm["guard_bb"] * step == guard_rf,
+                f"sync.json resample_metadata guard_bb mismatch in {job_dir}",
+            )
+            _require(
+                _is_strict_int(sync_rm.get("guard_rf")) and sync_rm["guard_rf"] == guard_rf,
+                f"sync.json resample_metadata guard_rf mismatch in {job_dir}",
+            )
+        if "step" in sync:
+            _require(_is_strict_int(sync["step"]) and sync["step"] == step, f"sync.json step mismatch in {job_dir}")
+
+        _require(
+            "synced" in sync and isinstance(sync["synced"], bool),
+            f"sync.json synced must be boolean in {job_dir}",
+        )
+        sync_locked = sync["synced"]
+        _require(
+            "origin_rf" in sync and _is_strict_int(sync["origin_rf"]),
+            f"sync.json origin_rf must be an integer in {job_dir}",
+        )
+        origin_rf = sync["origin_rf"]
+        _require(
+            "slot_rf_ranges" in sync and isinstance(sync["slot_rf_ranges"], list),
+            f"sync.json slot_rf_ranges must be a list in {job_dir}",
+        )
+        slot_rf_ranges = sync["slot_rf_ranges"]
+        if sync_locked:
+            if "gain_rf" in sync:
+                gain_rf_val = sync["gain_rf"]
+                _require(
+                    isinstance(gain_rf_val, (int, float))
+                    and not isinstance(gain_rf_val, bool)
+                    and math.isfinite(gain_rf_val)
+                    and gain_rf_val > 0.0,
+                    f"sync.json gain_rf must be finite and positive when synced in {job_dir}: {gain_rf_val!r}",
+                )
+            _require(
+                len(slot_rf_ranges) == BURST_TBS,
+                f"sync.json slot_rf_ranges length mismatch in {job_dir}: {len(slot_rf_ranges)} != {BURST_TBS}",
+            )
+            for idx_rng, rng_pair in enumerate(slot_rf_ranges):
+                exp_start = origin_rf + (2 * idx_rng + 1) * slot_len_rf - guard_rf
+                exp_end = origin_rf + (2 * idx_rng + 2) * slot_len_rf + guard_rf
+                _require(
+                    isinstance(rng_pair, list)
+                    and len(rng_pair) == 2
+                    and _is_strict_int(rng_pair[0])
+                    and _is_strict_int(rng_pair[1])
+                    and rng_pair == [exp_start, exp_end],
+                    f"sync.json slot_rf_ranges[{idx_rng}] mismatch in {job_dir}: "
+                    f"got {rng_pair!r}, expected {[exp_start, exp_end]!r}",
+                )
+                _require(
+                    exp_start >= 0 and exp_end <= aligned_len,
+                    f"sync.json slot_rf_ranges[{idx_rng}] out of bounds [0, {aligned_len}] in {job_dir}: "
+                    f"{[exp_start, exp_end]!r}",
+                )
+        else:
+            _require(len(slot_rf_ranges) == 0, f"unsynced sync.json must have empty slot_rf_ranges in {job_dir}")
+            _require(sync.get("gain_rf") is None, f"unsynced sync.json must have gain_rf=None in {job_dir}")
+
         for slot_i, r in enumerate(rows):
             tb = np.random.default_rng(seed + slot_i).integers(
                 256, size=plan["cfg"]["tbs_bits"] // 8, dtype=np.uint8
@@ -2634,30 +2770,109 @@ def evaluate_ota_matrix(
                 f"payload hash mismatch or duplicate in {job_dir}/{slot_i}",
             )
             seen_payloads.add(key)
-            _require(int(r["seed"]) == seed + slot_i and bool(r["synced"]) == bool(sync["synced"]), f"sync/seed mismatch in {job_dir}/{slot_i}")
-            _require(r["state"] in ("complete", "missing"), f"invalid state in {job_dir}/{slot_i}")
-            expected_ok = r["state"] == "complete" and bool(r["crc_ok"]) and r["error_bits"] == 0
-            _require(bool(r["ok"]) == expected_ok, f"ok flag mismatch in {job_dir}/{slot_i}")
-            if r["state"] == "complete":
+            _require(
+                _is_strict_int(r.get("seed")) and r["seed"] == seed + slot_i,
+                f"seed mismatch in {job_dir}/{slot_i}",
+            )
+            _require(
+                "synced" in r and isinstance(r["synced"], bool) and r["synced"] == sync_locked,
+                f"sync flag mismatch in {job_dir}/{slot_i}",
+            )
+            state = r.get("state")
+            _require(state in ("complete", "missing"), f"invalid state {state!r} in {job_dir}/{slot_i}")
+            for bfield in ("missing", "ok", "crc_ok", "tb_match"):
                 _require(
-                    int(r["slot_rf"]) == int(sync["origin_rf"]) + (2 * slot_i + 1) * slot_len_rf
-                    and int(r["slot_rf"]) + slot_len_rf <= int(dev["aligned"]),
+                    bfield in r and isinstance(r[bfield], bool),
+                    f"{bfield} must be boolean in {job_dir}/{slot_i}",
+                )
+            _require("error_bits" in r, f"missing error_bits in {job_dir}/{slot_i}")
+            err_bits = r["error_bits"]
+            if not sync_locked or state == "missing":
+                _require(
+                    state == "missing"
+                    and r["missing"] is True
+                    and r["ok"] is False
+                    and r["crc_ok"] is False
+                    and r["tb_match"] is False
+                    and err_bits is None,
+                    f"inconsistent unsynced/missing row fields in {job_dir}/{slot_i}",
+                )
+                if sync_locked:
+                    expected_slot_rf = origin_rf + (2 * slot_i + 1) * slot_len_rf
+                    if "slot_rf" in r and r["slot_rf"] is not None:
+                        _require(
+                            _is_strict_int(r["slot_rf"]) and r["slot_rf"] == expected_slot_rf,
+                            f"slot_rf mismatch in {job_dir}/{slot_i}",
+                        )
+                    if "decimation_phase" in r and r["decimation_phase"] is not None:
+                        _require(
+                            _is_strict_int(r["decimation_phase"])
+                            and r["decimation_phase"] == expected_slot_rf % step,
+                            f"decimation_phase mismatch in {job_dir}/{slot_i}",
+                        )
+            else:
+                _require(
+                    r["synced"] is True and r["missing"] is False,
+                    f"complete row must be synced and not missing in {job_dir}/{slot_i}",
+                )
+                tbs_bits = plan["cfg"].get("tbs_bits")
+                _require(
+                    _is_strict_int(err_bits)
+                    and err_bits >= 0
+                    and (not (_is_strict_int(tbs_bits) and tbs_bits > 0) or err_bits <= tbs_bits),
+                    f"complete row error_bits must be an integer in [0, tbs_bits] in {job_dir}/{slot_i}",
+                )
+                _require(
+                    r["tb_match"] is (err_bits == 0),
+                    f"tb_match mismatch in {job_dir}/{slot_i}",
+                )
+                expected_ok = r["crc_ok"] and r["tb_match"] and err_bits == 0
+                _require(r["ok"] is expected_ok, f"ok flag mismatch in {job_dir}/{slot_i}")
+                _require(
+                    "slot_rf" in r and _is_strict_int(r["slot_rf"]),
+                    f"slot_rf must be an integer in {job_dir}/{slot_i}",
+                )
+                slot_rf = r["slot_rf"]
+                expected_slot_rf = origin_rf + (2 * slot_i + 1) * slot_len_rf
+                win_start = slot_rf - guard_rf
+                win_end = slot_rf + slot_len_rf + guard_rf
+                _require(
+                    slot_rf == expected_slot_rf
+                    and win_start >= 0
+                    and win_end <= aligned_len
+                    and slot_rf_ranges[slot_i] == [win_start, win_end],
                     f"slot bounds mismatch in {job_dir}/{slot_i}",
                 )
+                _require(
+                    "decimation_phase" in r
+                    and _is_strict_int(r["decimation_phase"])
+                    and r["decimation_phase"] == slot_rf % step,
+                    f"decimation_phase mismatch in {job_dir}/{slot_i}: "
+                    f"got {r.get('decimation_phase')!r}, expected {slot_rf % step}",
+                )
                 exp_erased = 13 if d == "pusch" else 0
-                _require(int(r["erased"]) == exp_erased, f"erased count mismatch in {job_dir}/{slot_i}")
+                _require(
+                    "erased" in r and _is_strict_int(r["erased"]) and r["erased"] == exp_erased,
+                    f"erased count mismatch in {job_dir}/{slot_i}",
+                )
                 if verify_board_files:
                     sub = job_dir / str(slot_i)
                     rx_arr = np.load(sub / "rx.npy", allow_pickle=False)
                     _require(
-                        rx_arr.shape == (2, int(plan["fs"]) // 1000)
+                        rx_arr.ndim == 2
+                        and rx_arr.shape == (2, plan["fs"] // 1000)
                         and rx_arr.dtype == np.complex64
                         and _sha256_bytes(rx_arr) == r["rx_iq_sha256"],
                         f"rx.npy verification failed in {sub}",
                     )
                     dec = np.load(sub / "decoded.npy", allow_pickle=False)
                     _require(
-                        int(np.unpackbits(dec ^ tb).sum()) == int(r["error_bits"])
+                        dec.dtype == np.uint8 and dec.shape == tb.shape,
+                        f"decoded.npy dtype/shape mismatch in {sub}: "
+                        f"got dtype={dec.dtype}, shape={dec.shape}, expected dtype=uint8, shape={tb.shape}",
+                    )
+                    _require(
+                        int(np.unpackbits(dec ^ tb).sum()) == err_bits
                         and _sha256_bytes(dec) == r["output_sha256"],
                         f"decoded.npy verification failed in {sub}",
                     )
@@ -2671,8 +2886,17 @@ def evaluate_ota_matrix(
 
         if verify_board_files:
             raw_path = job_dir / "rx_raw.bin"
-            if raw_path.is_file() and dev.get("rx_raw_sha256"):
-                _require(siso.file_sha256(raw_path) == dev["rx_raw_sha256"], f"rx_raw.bin hash mismatch in {job_dir}")
+            if raw_path.is_file():
+                if dev.get("rx_raw_sha256"):
+                    _require(siso.file_sha256(raw_path) == dev["rx_raw_sha256"], f"rx_raw.bin hash mismatch in {job_dir}")
+                if all(k in dev for k in ("n", "warm", "count")):
+                    slot_bytes = continuity.HEADER_BYTES + dev["n"] * 4
+                    expected_raw_bytes = (dev["warm"] + dev["count"]) * 2 * slot_bytes
+                    _require(
+                        raw_path.stat().st_size == expected_raw_bytes,
+                        f"rx_raw.bin size mismatch in {job_dir}: "
+                        f"{raw_path.stat().st_size} != {expected_raw_bytes}",
+                    )
             tx_path = job_dir / "tx.ci16"
             if tx_path.is_file():
                 _require(siso.file_sha256(tx_path) == plan["tx_sha256"], f"tx.ci16 hash mismatch in {job_dir}")

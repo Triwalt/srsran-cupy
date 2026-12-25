@@ -184,6 +184,222 @@ def test_ota_matrix_sim_and_corruption_detection(tmp_path):
         mimo.evaluate_ota_matrix(corrupt_dir, verify_board_files=True, bootstrap_samples=100)
 
 
+def _read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_ota_matrix_round2_archive_integrity(tmp_path):
+    matrix_path = tmp_path / "matrix.json"
+    matrix_cfg = {
+        "rounds": 1,
+        "max_seconds": 300,
+        "att_db": 10.0,
+        "gain_db": 26.0,
+        "peak": 3072,
+        "warm": 2,
+        "count": 42,
+        "shuffle_seed": 760_000,
+        "base_seed": 3_100_000,
+        "pdsch": {"config_name": "pdsch", "lo": 2_450_000_000, "back": [0.0]},
+        "pusch": {"config_name": "pusch_tpmi0", "lo": 2_440_000_000, "back": [0.0]},
+    }
+    matrix_path.write_text(json.dumps(matrix_cfg), encoding="utf-8")
+    base_dir = tmp_path / "sweep_base"
+    mimo.run_ota_matrix(matrix_path, base_dir, mode="sim", min_free_gb=0.0)
+
+    def _clone(name: str) -> tuple[Path, Path]:
+        dst = tmp_path / name
+        shutil.copytree(base_dir, dst)
+        dl_dir = next((dst / "formal").glob("pdsch-*"))
+        return dst, dl_dir
+
+    # 1a: Legitimate producer-format unsynced DL archive passes with DL BLER=1.0.
+    dst, dl_dir = _clone("unsynced_valid")
+    sync = json.loads((dl_dir / "sync.json").read_text(encoding="utf-8"))
+    sync.update(synced=False, gain_rf=None, slot_rf_ranges=[])
+    (dl_dir / "sync.json").write_text(json.dumps(sync), encoding="utf-8")
+    rows = _read_jsonl(dl_dir / "rows.jsonl")
+    unsynced_rows = [
+        {
+            "id": r["id"],
+            "seed": r["seed"],
+            "payload_sha256": r["payload_sha256"],
+            "synced": False,
+            "state": "missing",
+            "missing": True,
+            "crc_ok": False,
+            "error_bits": None,
+            "tb_match": False,
+            "ok": False,
+        }
+        for r in rows
+    ]
+    _write_jsonl(dl_dir / "rows.jsonl", unsynced_rows)
+    eval_unsynced = mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+    assert eval_unsynced["planned_jobs"] == 2
+    assert eval_unsynced["invalid_jobs"] == 0
+    assert eval_unsynced["records_count"] == 10
+    assert eval_unsynced["total_passed"] == 5
+    q_by_dir = {q["d"]: q for q in eval_unsynced["quality"]}
+    assert q_by_dir["pdsch"]["bler"] == 1.0
+    assert q_by_dir["pdsch"]["missing"] == 5
+    assert q_by_dir["pusch"]["passed"] == 5
+
+    # 1b: Flipping only synced=False while keeping state="complete"/ok=True must be rejected.
+    dst, dl_dir = _clone("unsynced_complete_contradiction")
+    sync = json.loads((dl_dir / "sync.json").read_text(encoding="utf-8"))
+    sync["synced"] = False
+    (dl_dir / "sync.json").write_text(json.dumps(sync), encoding="utf-8")
+    rows = _read_jsonl(dl_dir / "rows.jsonl")
+    for r in rows:
+        r["synced"] = False
+    _write_jsonl(dl_dir / "rows.jsonl", rows)
+    with pytest.raises(ValueError):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # 1b-row: Valid unsynced sync.json paired with a synced=False/state="complete" row hits row check directly.
+    dst, dl_dir = _clone("unsynced_valid_sync_complete_row")
+    sync = json.loads((dl_dir / "sync.json").read_text(encoding="utf-8"))
+    sync.update(synced=False, gain_rf=None, slot_rf_ranges=[])
+    (dl_dir / "sync.json").write_text(json.dumps(sync), encoding="utf-8")
+    rows = _read_jsonl(dl_dir / "rows.jsonl")
+    rows[0].update(synced=False, state="complete", missing=False, crc_ok=True, error_bits=0, tb_match=True, ok=True)
+    for r in rows[1:]:
+        r.update(synced=False, state="missing", missing=True, crc_ok=False, error_bits=None, tb_match=False, ok=False)
+    _write_jsonl(dl_dir / "rows.jsonl", rows)
+    with pytest.raises(ValueError, match="inconsistent unsynced/missing row fields"):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # 1c: Additional contradiction checks (missing+ok, non-bool flags, bad ok/crc_ok/error_bits/state).
+    dst, dl_dir = _clone("unsynced_missing_ok")
+    sync = json.loads((dl_dir / "sync.json").read_text(encoding="utf-8"))
+    sync.update(synced=False, gain_rf=None, slot_rf_ranges=[])
+    (dl_dir / "sync.json").write_text(json.dumps(sync), encoding="utf-8")
+    bad_rows = [dict(r, ok=(idx == 0)) for idx, r in enumerate(unsynced_rows)]
+    _write_jsonl(dl_dir / "rows.jsonl", bad_rows)
+    with pytest.raises(ValueError):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    for label, mutate in (
+        ("nonbool_synced", lambda s, rs: (s.__setitem__("synced", 1), [r.__setitem__("synced", 1) for r in rs])),
+        ("nonbool_ok", lambda _s, rs: rs[0].__setitem__("ok", 1)),
+        ("ok_with_crc_false", lambda _s, rs: rs[0].__setitem__("crc_ok", False)),
+        ("ok_with_err_bits", lambda _s, rs: rs[0].__setitem__("error_bits", 1)),
+        ("err_bits_gt_tbs", lambda _s, rs: rs[0].update(error_bits=999_999, tb_match=False, ok=False)),
+        ("nonpos_gain_rf", lambda s, _rs: s.__setitem__("gain_rf", 0.0)),
+        ("bad_state", lambda _s, rs: rs[0].__setitem__("state", "partial")),
+    ):
+        dst, dl_dir = _clone(f"contra_{label}")
+        s = json.loads((dl_dir / "sync.json").read_text(encoding="utf-8"))
+        rs = _read_jsonl(dl_dir / "rows.jsonl")
+        mutate(s, rs)
+        (dl_dir / "sync.json").write_text(json.dumps(s), encoding="utf-8")
+        _write_jsonl(dl_dir / "rows.jsonl", rs)
+        with pytest.raises(ValueError):
+            mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # 1d: Legitimate synced=True row marked missing (e.g., decoder returned None) stays valid.
+    dst, dl_dir = _clone("synced_missing_row")
+    rs = _read_jsonl(dl_dir / "rows.jsonl")
+    rs[0].update(state="missing", missing=True, ok=False, crc_ok=False, tb_match=False, error_bits=None)
+    _write_jsonl(dl_dir / "rows.jsonl", rs)
+    eval_sm = mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+    assert eval_sm["total_passed"] == 9
+    assert {q["d"]: q for q in eval_sm["quality"]}["pdsch"]["missing"] == 1
+
+    # 2a/2b: Lower-bound violations (slot_rf == -1, and slot_rf == 0 with guard_rf > 0).
+    for label, target_slot0 in (("slot_rf_neg1", -1), ("guard_underflow", 0)):
+        for update_ranges in (False, True):
+            dst, dl_dir = _clone(f"{label}_rng{int(update_ranges)}")
+            plan = json.loads((dl_dir / "plan.json").read_text(encoding="utf-8"))
+            step = plan["step"]
+            sync = json.loads((dl_dir / "sync.json").read_text(encoding="utf-8"))
+            rs = _read_jsonl(dl_dir / "rows.jsonl")
+            shift = target_slot0 - rs[0]["slot_rf"]
+            sync["origin_rf"] += shift
+            if update_ranges:
+                sync["slot_rf_ranges"] = [[a + shift, b + shift] for a, b in sync["slot_rf_ranges"]]
+            for r in rs:
+                r["slot_rf"] += shift
+                r["decimation_phase"] = r["slot_rf"] % step
+            (dl_dir / "sync.json").write_text(json.dumps(sync), encoding="utf-8")
+            _write_jsonl(dl_dir / "rows.jsonl", rs)
+            with pytest.raises(ValueError):
+                mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # 2c: Upper-bound violation against consistent aligned length, plus tampered dev["aligned"] without board verify.
+    dst, dl_dir = _clone("upper_bound_meta")
+    plan = json.loads((dl_dir / "plan.json").read_text(encoding="utf-8"))
+    dev = json.loads((dl_dir / "device.json").read_text(encoding="utf-8"))
+    sync = json.loads((dl_dir / "sync.json").read_text(encoding="utf-8"))
+    rs = _read_jsonl(dl_dir / "rows.jsonl")
+    shift = dev["aligned"] + 1 - sync["slot_rf_ranges"][-1][1]
+    sync["origin_rf"] += shift
+    sync["slot_rf_ranges"] = [[a + shift, b + shift] for a, b in sync["slot_rf_ranges"]]
+    for r in rs:
+        r["slot_rf"] += shift
+        r["decimation_phase"] = r["slot_rf"] % plan["step"]
+    (dl_dir / "sync.json").write_text(json.dumps(sync), encoding="utf-8")
+    _write_jsonl(dl_dir / "rows.jsonl", rs)
+    with pytest.raises(ValueError, match="out of bounds"):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    dst, dl_dir = _clone("upper_bound_raw_mismatch")
+    dev = json.loads((dl_dir / "device.json").read_text(encoding="utf-8"))
+    dev["aligned"] += 1
+    (dl_dir / "device.json").write_text(json.dumps(dev), encoding="utf-8")
+    with pytest.raises(ValueError, match="aligned length mismatch"):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=False, bootstrap_samples=100)
+    with pytest.raises(ValueError, match="aligned length mismatch"):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # 2d: Wrong decimation_phase must be rejected.
+    dst, dl_dir = _clone("bad_decim_phase")
+    plan = json.loads((dl_dir / "plan.json").read_text(encoding="utf-8"))
+    rs = _read_jsonl(dl_dir / "rows.jsonl")
+    rs[0]["decimation_phase"] = (rs[0]["decimation_phase"] + 1) % plan["step"]
+    _write_jsonl(dl_dir / "rows.jsonl", rs)
+    with pytest.raises(ValueError, match="decimation_phase"):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # 2e: Tampered sync.json slot_rf_ranges must be rejected.
+    dst, dl_dir = _clone("bad_slot_rf_ranges")
+    sync = json.loads((dl_dir / "sync.json").read_text(encoding="utf-8"))
+    sync["slot_rf_ranges"][0][0] += 1
+    (dl_dir / "sync.json").write_text(json.dumps(sync), encoding="utf-8")
+    with pytest.raises(ValueError, match="slot_rf_ranges"):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # 3: Reshaping decoded.npy from (42,) to (1, 42) preserves bytes but must be rejected.
+    dst, dl_dir = _clone("reshaped_decoded")
+    dec_file = dl_dir / "0" / "decoded.npy"
+    dec_arr = np.load(dec_file, allow_pickle=False)
+    assert dec_arr.ndim == 1
+    np.save(dec_file, dec_arr.reshape(1, -1), allow_pickle=False)
+    with pytest.raises(ValueError, match="decoded.npy dtype/shape mismatch"):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # Also verify reshaped rx.npy is rejected.
+    dst, dl_dir = _clone("reshaped_rx")
+    rx_file = dl_dir / "0" / "rx.npy"
+    rx_arr = np.load(rx_file, allow_pickle=False)
+    np.save(rx_file, rx_arr.reshape(1, rx_arr.shape[0], rx_arr.shape[1]), allow_pickle=False)
+    with pytest.raises(ValueError, match="rx.npy verification failed"):
+        mimo.evaluate_ota_matrix(dst, verify_board_files=True, bootstrap_samples=100)
+
+    # Bonus: non-string config_name in validate_ota_matrix_plan raises ValueError cleanly.
+    for bad_name in (123, None, ["pdsch"]):
+        with pytest.raises(ValueError, match="config_name must be a string"):
+            mimo.validate_ota_matrix_plan(
+                [{"r": 0, "k": 0, "d": "pdsch", "config_name": bad_name, "seed": 9_000_000}],
+                tmp_path / f"bad_cfg_{type(bad_name).__name__}",
+            )
+
+
 # ---------------------------------------------------------------------------
 # Unified CLI parser & lazy-import --help
 # ---------------------------------------------------------------------------
@@ -491,10 +707,14 @@ def test_evaluate_ota_matrix_uses_plan_tbs_bits(tmp_path):
     job_dir.mkdir(parents=True)
     payloads = []
     rows = []
+    slot_len_rf = 7680 * 32
+    guard_rf = mimo.GUARD_BB * 32
+    origin_rf = 100
     for slot_i in range(mimo.BURST_TBS):
         tb = np.random.default_rng(seed + slot_i).integers(256, size=custom_tbs_bits // 8, dtype=np.uint8)
         key = mimo._sha256_bytes(tb)
         payloads.append(key)
+        slot_rf = origin_rf + (2 * slot_i + 1) * slot_len_rf
         rows.append(
             {
                 "id": slot_i,
@@ -502,10 +722,13 @@ def test_evaluate_ota_matrix_uses_plan_tbs_bits(tmp_path):
                 "payload_sha256": key,
                 "synced": True,
                 "state": "complete",
+                "missing": False,
                 "crc_ok": True,
                 "error_bits": 0,
+                "tb_match": True,
                 "ok": True,
-                "slot_rf": 100 + (2 * slot_i + 1) * 7680 * 32,
+                "slot_rf": slot_rf,
+                "decimation_phase": slot_rf % 32,
                 "erased": 0,
                 "sinr": 20.0,
                 "kappa_p50_p95_max": [1.0, 1.0, 1.0],
@@ -545,7 +768,23 @@ def test_evaluate_ota_matrix_uses_plan_tbs_bits(tmp_path):
         json.dumps({"aligned_valid": True, "clips": [False, False], "delta": 0, "aligned": 10_000_000}),
         encoding="utf-8",
     )
-    (job_dir / "sync.json").write_text(json.dumps({"synced": True, "origin_rf": 100}), encoding="utf-8")
+    (job_dir / "sync.json").write_text(
+        json.dumps(
+            {
+                "synced": True,
+                "origin_rf": origin_rf,
+                "step": 32,
+                "slot_rf_ranges": [
+                    [
+                        origin_rf + (2 * idx + 1) * slot_len_rf - guard_rf,
+                        origin_rf + (2 * idx + 2) * slot_len_rf + guard_rf,
+                    ]
+                    for idx in range(mimo.BURST_TBS)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     (job_dir / "rows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
     mimo.evaluate_ota_matrix(tmp_path, bootstrap_samples=100)
