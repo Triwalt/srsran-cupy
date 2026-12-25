@@ -18,6 +18,20 @@ from .. import precoding, sequences
 from ._pilots import generate_dmrs
 
 _QM = {'QPSK': 2, '16QAM': 4, '64QAM': 6, '256QAM': 8}
+
+if GPU:
+    # plan_resources 给出互不重复的时隙坐标。各端口共用数据掩码，只让首端口写。
+    _scatter_data = cp.ElementwiseKernel(
+        'complex64 value, int32 symbol, int32 k, int32 width, int32 count',
+        'raw complex64 grid, raw bool mask',
+        '''
+        int port = i / count;
+        int re = symbol * width + k;
+        grid[port * 14 * width + re] = value;
+        if (port == 0) mask[re] = true;
+        ''', 'group9_scatter_data')
+
+
 def _identity(layers, scale):
     return cp.eye(layers, dtype=cp.complex64) * scale
 
@@ -66,10 +80,8 @@ def _data_plan(cfg):
     """每次调用公共规划器，数据掩码始终取本次返回的坐标。"""
     plan = plan_resources(dict(vars(cfg), reserved=tuple(vars(r) for r in cfg.reserved)))
     allocation, dmrs_reserved, reserved = _allocation_masks(cfg)
-    data = cp.zeros_like(reserved)
-    data[plan.data_l, plan.data_k] = True
     return plan.data_l, plan.data_k, dict(allocation=allocation, reserved=reserved,
-                                         dmrs_reserved=dmrs_reserved, data=data)
+                                         dmrs_reserved=dmrs_reserved)
 
 
 def _configuration(cfg):
@@ -241,8 +253,15 @@ def _transmit(tb, cfg, actual, geom, *, dmrs_boost_db=0.0, _mimo_weights=None):
     # 配置和阶段记录是 [P,L]，8 号构造函数收 [L,P]。这里只转置，不共轭。
     matrix = _public_weights(weights)
     ports = precoding.apply_precoding(layers, matrix, quantize_cbf16=False)
+    if ports.shape != (actual.nof_layers, nre):
+        raise ValueError('Unexpected precoded data shape')
     grid = cp.zeros((actual.nof_layers, 14, actual.grid_n_rb*12), cp.complex64)
-    grid[:, data_l, data_k] = ports
+    data_mask = cp.zeros_like(masks['reserved'])
+    if GPU:
+        _scatter_data(ports, data_l, data_k, grid.shape[-1], nre, grid, data_mask)
+    else:
+        grid[:, data_l, data_k] = ports
+        data_mask[data_l, data_k] = True
 
     start_rb = actual.bwp_start_rb + actual.rb_start
     reference = actual.bwp_start_rb if actual.dmrs_reference == 'PRB0' else 0
@@ -284,7 +303,7 @@ def _transmit(tb, cfg, actual, geom, *, dmrs_boost_db=0.0, _mimo_weights=None):
                   dmrs_base=pilot_layers[0].copy(), dmrs_layer_symbols=pilot_layers, dmrs=pilots,
                   data_l=data_l, data_k=data_k,
                   dmrs_l=pl, dmrs_k=pilot_k,
-                  allocation_mask=masks['allocation'], data_mask=masks['data'],
+                  allocation_mask=masks['allocation'], data_mask=data_mask,
                   reserved_mask=masks['reserved'],
                   dmrs_reserved_mask=masks['dmrs_reserved'], dmrs_mask=dmrs_mask,
                   grid_complex64=grid, grid_bf16_compatible=bf16_compatible(grid))

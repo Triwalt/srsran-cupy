@@ -15,10 +15,30 @@ if GPU:
         'complex64 p', 'float32 energy, complex64 conjugate',
         'energy = __fmul_rn(p.real(), p.real()) + __fmul_rn(p.imag(), p.imag());'
         'conjugate = conj(p);', 'group9_pilot_terms')
-    _pilot_residual = cp.ElementwiseKernel(
-        'complex64 y, complex64 predicted', 'complex64 residual, float32 power',
+    # 单导频符号没有跨符号求和。复除与单位旋转沿用 CuPy 的 complex64
+    # 运算，最后加正零以保留 mean 从零开始累加时的带符号零约定。
+    _single_symbol_ls = cp.ElementwiseKernel(
+        'complex64 y, complex64 conjugate, float32 energy', 'complex64 ls',
         '''
-        residual = y - predicted;
+        complex<float> h = (y * conjugate) / complex<float>(energy, 0);
+        h *= complex<float>(1.f, -0.f);
+        ls = complex<float>(__fadd_rn(h.real(), 0.f), __fadd_rn(h.imag(), 0.f));
+        ''', 'group9_single_symbol_ls')
+    _audit_rotation = cp.ElementwiseKernel(
+        'complex64 correlation, float32 epoch, raw float32 epochs, float32 tau',
+        'complex64 rotation',
+        '''
+        float phase = atan2f(correlation.imag(), correlation.real());
+        float cfo = phase / (tau * (epochs[1] - epochs[0]));
+        rotation = exp(-complex<float>(0, tau) * epoch * cfo);
+        ''', 'group9_audit_rotation')
+    _pilot_residual = cp.ElementwiseKernel(
+        'complex64 y, complex64 h, complex64 rotation',
+        'complex64 residual, float32 power',
+        '''
+        complex<float> predicted = h * rotation;
+        residual = complex<float>(__fsub_rn(y.real(), predicted.real()),
+                                  __fsub_rn(y.imag(), predicted.imag()));
         power = powf(abs(residual), 2.0f);
         ''', 'group9_pilot_residual')
     _power = cp.ElementwiseKernel(
@@ -49,6 +69,18 @@ if GPU:
         // 与 CuPy 的类型提升一致，保留复乘时零值的符号。
         value = complex<float>(amplitude, 0) * exp(complex<float>(0, 1) * complex<float>(phase, 0));
         ''', 'group9_edge_predict')
+    # 直接写入 FFT 输入，把两端的虚拟导频拼接和尾部补零合为一次。
+    _pad_edges = cp.ElementwiseKernel(
+        'raw complex64 ls, raw complex64 edges, int32 width, int32 n, int32 ports, int32 pitch',
+        'complex64 sample',
+        '''
+        int row = i / pitch;
+        int col = i % pitch;
+        if (col < n) sample = edges[row * n + col];
+        else if (col < n + width) sample = ls[row * width + col - n];
+        else if (col < 2 * n + width) sample = edges[(ports + row) * n + col - width - n];
+        else sample = complex<float>(0, 0);
+        ''', 'group9_pad_edges')
     try:
         from cupy._math.misc import _choose_conv_method
     except ImportError:
@@ -151,6 +183,38 @@ def _gpu_geometry(cfg):
     return _last_geometry.value
 
 
+def _audit_ls(received, reference, dmrs_epochs):
+    """按导频符号计算 LS，返回功率、平均信道和残差所需的反向旋转。"""
+    count = received.shape[1]
+    if GPU:
+        pilot_energy, conjugate = _pilot_terms(reference)
+        if count == 1:
+            ls = _single_symbol_ls(received[:, 0], conjugate, pilot_energy)
+            return pilot_energy, ls, cp.complex64(1)
+        products = received * conjugate / pilot_energy
+    else:
+        pilot_energy = reference.real * reference.real + reference.imag * reference.imag
+        products = received * cp.conj(reference) / pilot_energy
+    if GPU and count > 1:
+        # 保持互相关的求和次序，只合并归约后的逐端口相位运算。
+        correlation = cp.sum(products[:, 1] * cp.conj(products[:, 0]), axis=-1)
+        rotations = _audit_rotation(correlation[:, None], dmrs_epochs, dmrs_epochs,
+                                    cp.float32(2 * math.pi))
+    elif count > 1:
+        phase = cp.angle(cp.sum(products[:, 1] * cp.conj(products[:, 0]), axis=-1))
+        cfo = (phase / (cp.float32(2 * math.pi) * (dmrs_epochs[1] - dmrs_epochs[0]))).astype(cp.float32)
+        rotations = cp.exp(-cp.complex64(2j * math.pi) * dmrs_epochs[None, :] * cfo[:, None]).astype(cp.complex64)
+    if count == 1:
+        # 单符号不估 CFO。保留原来的复乘和带符号零，省去常数数组和共轭核。
+        rotation = cp.complex64(complex(1., -0.))
+        inverse = cp.complex64(1)
+    else:
+        rotation = rotations[:, :, None]
+        inverse = cp.conj(rotation)
+    ls = cp.mean(products * rotation, axis=1).astype(cp.complex64, copy=False)
+    return pilot_energy, ls, inverse
+
+
 def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None, spectra=None):
     """重算公开估计器未返回的中间量，按端口批量保留。"""
     ports = cfg.rx_ports
@@ -159,25 +223,16 @@ def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None,
     # 按端口连续存放，保持 NumPy 在导频轴上的归约顺序。
     received = cp.ascontiguousarray(received).reshape(len(ports), count, width)
     reference = pilots.reshape(count, width)
-    if GPU:
-        pilot_energy, conjugate = _pilot_terms(reference)
-        products = received * conjugate / pilot_energy
-    else:
-        pilot_energy = reference.real * reference.real + reference.imag * reference.imag
-        products = received * cp.conj(reference) / pilot_energy
-    if count > 1:
-        phase = cp.angle(cp.sum(products[:, 1] * cp.conj(products[:, 0]), axis=-1))
-        cfo = (phase / (cp.float32(2 * math.pi) * (dmrs_epochs[1] - dmrs_epochs[0]))).astype(cp.float32)
-        rotations = cp.exp(-cp.complex64(2j * math.pi) * dmrs_epochs[None, :] * cfo[:, None]).astype(cp.complex64)
-    else:
-        # 只有一个导频符号时 CFO 固定为零，保留复指数虚部的负零。
-        rotations = cp.full((len(ports), 1), complex(1., -0.), dtype=cp.complex64)
-    ls = cp.mean(products * rotations[:, :, None], axis=1).astype(cp.complex64)
+    pilot_energy, ls, inverse = _audit_ls(received, reference, dmrs_epochs)
     nvirtual = 6 if cfg.rb_count == 1 else min(12, half)
     edges = _virtual_edges(ls, nvirtual, geometry)
-    enlarged = cp.concatenate((edges[0], ls, edges[1]), axis=1)
-    if _choose_conv_method is not None and _choose_conv_method(enlarged[0], coefs, 'same') == 'fft':
-        fft_size = next_fast_len(enlarged.shape[-1] + coefs.size - 1)
+    span = width + 2 * nvirtual
+    # 选择卷积方法只需形状和类型。未提供选择器时沿用逐端口 convolve。
+    if (_choose_conv_method is not None and
+            _choose_conv_method(cp.broadcast_to(ls[0, :1], (span,)), coefs, 'same') == 'fft'):
+        fft_size = next_fast_len(span + coefs.size - 1)
+        enlarged = _pad_edges(ls, edges, width, nvirtual, len(ports), fft_size,
+                              size=len(ports) * fft_size).reshape(len(ports), fft_size)
         if plan is None:
             spectrum = cp.fft.fft(enlarged, fft_size, axis=-1)
             filter_spectrum = spectra.get(fft_size) if spectra is not None else None
@@ -192,17 +247,19 @@ def _audit_arrays(received, cfg, pilots, constants, plan=None, *, geometry=None,
                 convolution = cp.fft.ifft(spectrum * spectra[fft_size], fft_size, axis=-1)
         filtered = convolution[:, half + nvirtual:half + nvirtual + width].astype(cp.complex64)
     else:
+        enlarged = cp.concatenate((edges[0], ls, edges[1]), axis=1)
         filtered = cp.stack([cp.convolve(edge, coefs, 'same')[nvirtual:nvirtual + width]
-                             for edge in enlarged]).astype(cp.complex64)
-    predicted = filtered[:, None, :] * reference * cp.conj(rotations[:, :, None])
+                             for edge in enlarged]).astype(cp.complex64, copy=False)
     if GPU:
-        residual, residual_power = _pilot_residual(received, predicted)
+        residual, residual_power = _pilot_residual(
+            received, filtered[:, None, :] * reference, inverse)
         # 只融合逐点计算，求和与求均值保留 CuPy 的归约顺序。
         raw_noise, upstream_noise, rsrp = _noise_stats(
             cp.sum(residual_power, axis=(1, 2)), cp.float32(count * width - 1),
             cp.mean(_power(filtered), axis=-1), cp.mean(pilot_energy))
         frequency = _interpolate(filtered, width, size=filtered.size * 2).reshape(len(ports), -1)
     else:
+        predicted = filtered[:, None, :] * reference * inverse
         residual = received - predicted
         raw_noise = (cp.sum(cp.abs(residual) ** 2, axis=(1, 2)) / cp.float32(count * width - 1)).astype(cp.float32)
         rsrp = (cp.mean(cp.abs(filtered) ** 2, axis=-1) * cp.mean(pilot_energy)).astype(cp.float32)

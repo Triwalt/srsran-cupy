@@ -94,6 +94,36 @@ def pusch_rx(grid,cfg):
     return _pusch_rx(grid, cfg, allow_empty=False)
 
 
+if GPU:
+    # 三段 UCI 合计最多 16 位。只回读一次错误标记，空段不取值。
+    _uci_flags = cp.ElementwiseKernel(
+        'raw uint8 ack, raw uint8 first, raw uint8 second', 'int32 flags',
+        '''
+        flags = 0;
+        for (int j = 0; j < ack.size(); ++j) if (ack[j] > 1) flags |= 1;
+        for (int j = 0; j < first.size(); ++j) if (first[j] > 1) flags |= 2;
+        for (int j = 0; j < second.size(); ++j) if (second[j] > 1) flags |= 4;
+        ''', 'group9_uci_flags')
+
+
+def _validate_uci(cfg, harq, c1, c2):
+    parts = (('harq', harq), ('csi1', c1), ('csi2', c2))
+    for key, bits in parts:
+        if bits.shape != (cfg['uci_' + key + '_bits'],) or bits.dtype != cp.uint8:
+            raise ValueError('Bad UCI bits ' + key)
+    if GPU:
+        if not (harq.size or c1.size or c2.size):
+            return
+        flags = int(_uci_flags(harq, c1, c2, size=1)[0])
+        for i, (key, _) in enumerate(parts):
+            if flags & (1 << i):
+                raise ValueError('Bad UCI bits ' + key)
+    else:
+        for key, bits in parts:
+            if bits.size and cp.any(bits > 1):
+                raise ValueError('Bad UCI bits ' + key)
+
+
 def _pusch_rx(grid, cfg, *, allow_empty, audit=True):
     """上游空接收对照可把全零网格当作完整擦除，公共入口仍严格拒绝。"""
     # 仅内部性能实验可省略独立重算，公共入口始终要求完整审计。
@@ -113,9 +143,7 @@ def _pusch_rx(grid, cfg, *, allow_empty, audit=True):
     if llr.shape!=(total,) or gold.shape!=(total,) or llr.dtype!=cp.int8 or gold.dtype!=cp.uint8:
         raise ValueError('Bad PUSCH demapper output')
     sch,harq,c1,c2,demux,control=demux_decode(llr,gold,cfg)
-    for k,v in (('harq',harq),('csi1',c1),('csi2',c2)):
-        if v.shape!=(cfg['uci_'+k+'_bits'],) or v.dtype!=cp.uint8 or (v.size and bool(cp.any(v>1))):
-            raise ValueError('Bad UCI bits '+k)
+    _validate_uci(cfg, harq, c1, c2)
     tb,ok,coding,diag=decode_transport_block(sch,SimpleNamespace(**cfg),int(sch.size))
     stages={'input_grid':grid,'data_llr':llr,'data_gold':gold,'harq':harq,'csi1':c1,'csi2':c2,**coding}
     for prefix,group in (('front',front),('uci',demux)):
@@ -133,10 +161,11 @@ class PdschOfflineResult:
 
 
 if GPU:
-    # 高位表示至少一个非零导频，低位表示出现非有限值。一次回读即可判定。
+    # 低两位记录 LS 非有限和非零状态，第三位记录整张输入网格的异常。
     _ls_flags = cp.ReductionKernel(
-        'complex64 x', 'int32 flags',
-        '(!isfinite(x.real()) || !isfinite(x.imag())) ? 1 : (abs(x) > 0 ? 2 : 0)',
+        'complex64 x, int32 finite', 'int32 flags',
+        '(finite ? 0 : 4) | '
+        '((!isfinite(x.real()) || !isfinite(x.imag())) ? 1 : (abs(x) > 0 ? 2 : 0))',
         'a | b', 'flags = a', '0', 'group9_dl_ls_flags')
     _valid_power = cp.ReductionKernel(
         'complex64 h, float32 tiny', 'int32 ok',
@@ -144,9 +173,12 @@ if GPU:
         'a & b', 'ok = a', '1', 'group9_dl_valid_power')
 
 
-def _usable_ls(ls):
+def _usable_ls(ls, finite_grid=1):
     if GPU:
-        return int(_ls_flags(ls)) == 2
+        flags = int(_ls_flags(ls, finite_grid))
+        if flags & 4:
+            raise ValueError('grid contains nonfinite samples')
+        return flags == 2
     return bool(cp.all(cp.isfinite(ls))) and bool(cp.any(cp.abs(ls) > 0))
 
 
@@ -167,6 +199,7 @@ def pdsch_rx_offline(grid, cfg):
     from .resources import plan_resources
     from .modem import _all_finite, gold_bits, public_soft_demodulate, descramble_llr
     from ._pilots import generate_dmrs
+    from ._ul_front import gather_data
     from ._public_estimation import estimate as public_estimate, equalize as public_equalize
 
     if type(cfg) is not dict:
@@ -182,7 +215,11 @@ def pdsch_rx_offline(grid, cfg):
         raise ValueError('invalid offline PDSCH grid layout')
     if GPU and grid.device.id != cp.cuda.Device().id:
         raise ValueError('grid belongs to another CUDA device')
-    if not _all_finite(grid):
+    finite_grid = 1
+    if GPU:
+        from .modem import _finite_complex
+        finite_grid = _finite_complex(grid)
+    elif not _all_finite(grid):
         raise ValueError('grid contains nonfinite samples')
     if any(cfg.get(k, 0.0) != 0.0 for k in ('data_to_sss_db', 'dmrs_to_sss_db')) or cfg.get('ptrs') is not None:
         raise NotImplementedError('offline peer requires zero-dB power ratios and no PTRS')
@@ -191,17 +228,15 @@ def pdsch_rx_offline(grid, cfg):
     pilots = generate_dmrs(cfg).value
     received = grid[0, pl, pk]
     ls = received / pilots
-    if not _usable_ls(ls):
+    if not _usable_ls(ls, finite_grid):
         raise ValueError('PDSCH has no usable received DMRS')
     ls = ls.reshape(len(cfg['dmrs_symbols']), -1)
     public = public_estimate(grid, cfg, pilots, 1e-6, enable_cbf16=False)
     channel_grid = public.channel_estimates[0, 0]
-    channel = channel_grid[plan.data_l, plan.data_k]
+    data, channel = gather_data(grid, channel_grid[None], plan.data_l, plan.data_k)
     if not _usable_channel(channel):
         raise ValueError('PDSCH has an unusable data channel estimate')
-    data = grid[0, plan.data_l, plan.data_k]
-    equalized, equalized_variance = public_equalize(
-        data[None, :], channel[None, :], public.noise_variances)
+    equalized, equalized_variance = public_equalize(data, channel, public.noise_variances)
     llr_float, quantized = public_soft_demodulate(equalized, equalized_variance, 'QPSK')
     gold = gold_bits((cfg['rnti'] << 15) + cfg['n_id'], plan.total_bits)
     llr = descramble_llr(quantized, gold)
